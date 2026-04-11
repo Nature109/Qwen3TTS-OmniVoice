@@ -1,0 +1,7 @@
+# Orchestrator has no ML dependencies — it just calls the two backend
+# services over HTTP and manages session state. This allows it to run
+# on a CPU-only host with minimal footprint.
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.5
+httpx>=0.27

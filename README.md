@@ -23,13 +23,36 @@ voice-design-research/
 ├── NOTICE               upstream プロジェクトへの帰属表示
 ├── .gitignore
 ├── docs/
-│   └── SPECS.md         技術仕様書 (ライセンス・API・統合方針)
+│   ├── SPECS.md         技術仕様書 (ライセンス・API・統合方針)
+│   └── ARCHITECTURE.md  サービス構成とデータフロー (Phase 1)
+├── shared/
+│   └── schemas.py       Pydantic 共通スキーマ
+├── services/
+│   ├── qwen_tts/        Qwen3-TTS FastAPI ラッパー (transformers 4.57 環境)
+│   ├── omnivoice/       OmniVoice FastAPI ラッパー (transformers 5.3+ 環境)
+│   └── orchestrator/    セッション管理 + ブリッジロジック (ML依存なし)
+├── tests/
+│   └── test_orchestrator_mock.py   モックで全統合ロジックを検証 (8 tests)
 └── upstream/
     ├── Qwen3-TTS/       https://github.com/QwenLM/Qwen3-TTS (Apache 2.0)
     └── OmniVoice/       https://github.com/k2-fsa/OmniVoice (Apache 2.0)
 ```
 
 `upstream/` 配下は外部プロジェクトのスナップショット (shallow clone) を保持。改変時は変更ファイルに注記を残し、NOTICE に従うこと。
+
+## ステータス
+
+- **Phase 1 (完了)**: サービス骨格 + 共通スキーマ + セッション管理 + モックテスト (8 tests passing)
+- **Phase 2 (未着手)**: 各サービスの実モデル読み込み/推論 (GPU 必須)
+- **Phase 3 (未着手)**: セッション管理の本格実装 (永続化、マルチレプリカ)
+- **Phase 4 (未着手)**: Docker / docker-compose 化
+
+Phase 1 のテストは GPU なしで実行可能:
+```bash
+cd voice-design-research
+pip install -r services/orchestrator/requirements.txt pytest pytest-asyncio
+python -m pytest tests/ -v
+```
 
 ## 統合上の主要な制約
 

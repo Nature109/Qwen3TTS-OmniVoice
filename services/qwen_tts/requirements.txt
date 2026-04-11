@@ -1,0 +1,17 @@
+# Phase 1 — framework-only dependencies for the skeleton.
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.5
+
+# Phase 2 — model dependencies (install separately, requires GPU).
+#
+# The qwen-tts package pins transformers==4.57.3 and accelerate==1.12.0,
+# which conflict with OmniVoice (transformers>=5.3.0). Keep this service
+# in its own virtualenv / container.
+#
+# pip install qwen-tts
+# pip install flash-attn --no-build-isolation
+#
+# Runtime extras used by _wav_to_payload:
+numpy
+soundfile
