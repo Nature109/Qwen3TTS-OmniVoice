@@ -38,45 +38,54 @@ QWEN_BRIDGE_LANGUAGES = [
 # every language in a dropdown is unreadable, so we expose the most
 # common ones plus an "Other (free input)" option so power users can
 # type any ISO code / OmniVoice language name directly.
+#
+# Each label keeps its English name (which the orchestrator passes
+# through to OmniVoice via the ISO code on the right) and appends a
+# Japanese gloss so bilingual users can scan the dropdown quickly.
 OMNI_COMMON_LANGUAGES: list[tuple[str, str]] = [
-    ("English", "en"),
-    ("Japanese", "ja"),
-    ("Mandarin Chinese", "zh"),
-    ("Korean", "ko"),
-    ("Spanish", "es"),
-    ("French", "fr"),
-    ("German", "de"),
-    ("Italian", "it"),
-    ("Portuguese", "pt"),
-    ("Russian", "ru"),
-    ("Arabic", "ar"),
-    ("Hindi", "hi"),
-    ("Bengali", "bn"),
-    ("Vietnamese", "vi"),
-    ("Thai", "th"),
-    ("Indonesian", "id"),
-    ("Malay", "ms"),
-    ("Turkish", "tr"),
-    ("Dutch", "nl"),
-    ("Polish", "pl"),
-    ("Ukrainian", "uk"),
-    ("Swedish", "sv"),
-    ("Czech", "cs"),
-    ("Finnish", "fi"),
-    ("Greek", "el"),
-    ("Hebrew", "he"),
-    ("Persian", "fa"),
-    ("Urdu", "ur"),
-    ("Tamil", "ta"),
-    ("Swahili", "sw"),
-    ("Zulu", "zu"),
-    ("Yoruba", "yo"),
-    ("Hausa", "ha"),
-    ("Amharic", "am"),
-    ("Other (free input)", ""),
+    ("English (英語)", "en"),
+    ("Japanese (日本語)", "ja"),
+    ("Mandarin Chinese (中国語)", "zh"),
+    ("Korean (韓国語)", "ko"),
+    ("Spanish (スペイン語)", "es"),
+    ("French (フランス語)", "fr"),
+    ("German (ドイツ語)", "de"),
+    ("Italian (イタリア語)", "it"),
+    ("Portuguese (ポルトガル語)", "pt"),
+    ("Russian (ロシア語)", "ru"),
+    ("Arabic (アラビア語)", "ar"),
+    ("Hindi (ヒンディー語)", "hi"),
+    ("Bengali (ベンガル語)", "bn"),
+    ("Vietnamese (ベトナム語)", "vi"),
+    ("Thai (タイ語)", "th"),
+    ("Indonesian (インドネシア語)", "id"),
+    ("Malay (マレー語)", "ms"),
+    ("Turkish (トルコ語)", "tr"),
+    ("Dutch (オランダ語)", "nl"),
+    ("Polish (ポーランド語)", "pl"),
+    ("Ukrainian (ウクライナ語)", "uk"),
+    ("Swedish (スウェーデン語)", "sv"),
+    ("Czech (チェコ語)", "cs"),
+    ("Finnish (フィンランド語)", "fi"),
+    ("Greek (ギリシャ語)", "el"),
+    ("Hebrew (ヘブライ語)", "he"),
+    ("Persian (ペルシア語)", "fa"),
+    ("Urdu (ウルドゥー語)", "ur"),
+    ("Tamil (タミル語)", "ta"),
+    ("Swahili (スワヒリ語)", "sw"),
+    ("Zulu (ズールー語)", "zu"),
+    ("Yoruba (ヨルバ語)", "yo"),
+    ("Hausa (ハウサ語)", "ha"),
+    ("Amharic (アムハラ語)", "am"),
+    ("Other / その他 (free input)", ""),
 ]
 
 OMNI_LABEL_TO_CODE = {label: code for label, code in OMNI_COMMON_LANGUAGES}
+
+# Sentinel label for the free-input override in the Target language
+# dropdown. Kept as a module constant so tests + app.py don't hard-code
+# the string and drift if the label is ever reworded.
+OMNI_OTHER_LABEL = "Other / その他 (free input)"
 
 # Radio button value constants (exported for the tests + app.py so the
 # two stay in sync without fragile string duplication).
@@ -315,7 +324,7 @@ def generate(
                     "**Error:** Full pipeline mode needs a target text"
                     " to synthesize.",
                 )
-            if target_language_label == "Other (free input)":
+            if target_language_label == OMNI_OTHER_LABEL:
                 target_lang = target_language_free.strip()
             else:
                 target_lang = OMNI_LABEL_TO_CODE.get(target_language_label, "en")

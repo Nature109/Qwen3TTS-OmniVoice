@@ -24,6 +24,7 @@ import soundfile as sf
 from services.gradio_ui.client import (
     OMNI_COMMON_LANGUAGES,
     OMNI_LABEL_TO_CODE,
+    OMNI_OTHER_LABEL,
     OUTPUT_FULL_PIPELINE,
     OUTPUT_QWEN_ONLY,
     QWEN_BRIDGE_LANGUAGES,
@@ -53,12 +54,34 @@ def test_omni_common_languages_well_formed():
     # No duplicates.
     assert len(labels) == len(set(labels))
     # "Other" sentinel exists and maps to an empty code.
-    assert OMNI_LABEL_TO_CODE["Other (free input)"] == ""
-    # Every other entry has a non-empty code.
+    assert OMNI_OTHER_LABEL in OMNI_LABEL_TO_CODE
+    assert OMNI_LABEL_TO_CODE[OMNI_OTHER_LABEL] == ""
+    # Every other entry has a non-empty ISO code.
     for label, code in OMNI_COMMON_LANGUAGES:
-        if label == "Other (free input)":
+        if label == OMNI_OTHER_LABEL:
             continue
         assert code, f"{label} must have a non-empty code"
+
+
+def test_omni_common_languages_have_japanese_annotations():
+    """Each non-sentinel label must include a Japanese gloss in parens.
+
+    The Gradio UI request was to append '「フランス語」「ドイツ語」' etc. so
+    bilingual users can scan the dropdown quickly. This test pins that
+    contract so future edits don't silently drop the annotations.
+    """
+    for label, _ in OMNI_COMMON_LANGUAGES:
+        if label == OMNI_OTHER_LABEL:
+            continue
+        assert "(" in label and ")" in label, (
+            f"{label!r} is missing its Japanese annotation in parens"
+        )
+        # At least one CJK char in the parenthetical → crude but
+        # effective guard against accidentally reverting to English-only.
+        inside = label[label.index("(") + 1 : label.rindex(")")]
+        assert any("\u3000" <= ch <= "\u9fff" for ch in inside), (
+            f"{label!r} parenthetical has no Japanese characters"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +280,7 @@ def test_generate_design_full_pipeline_picks_dropdown_code():
         bridge_sample_text="Hi.",
         output_mode=OUTPUT_FULL_PIPELINE,
         target_text="Jambo!",
-        target_language_label="Swahili",
+        target_language_label="Swahili (スワヒリ語)",
     )
     try:
         assert audio_path is not None
@@ -283,7 +306,7 @@ def test_generate_design_full_pipeline_other_language_override():
         bridge_sample_text="...",
         output_mode=OUTPUT_FULL_PIPELINE,
         target_text="Sanibonani!",
-        target_language_label="Other (free input)",
+        target_language_label=OMNI_OTHER_LABEL,
         target_language_free="zu",
     )
     try:
@@ -342,7 +365,7 @@ def test_generate_upload_full_pipeline():
             bridge_sample_text="Sample.",
             output_mode=OUTPUT_FULL_PIPELINE,
             target_text="Hola mundo",
-            target_language_label="Spanish",
+            target_language_label="Spanish (スペイン語)",
         )
     finally:
         os.unlink(ref_path)
@@ -404,7 +427,7 @@ def test_generate_full_pipeline_empty_target_text_returns_error():
         bridge_sample_text="...",
         output_mode=OUTPUT_FULL_PIPELINE,
         target_text="",
-        target_language_label="English",
+        target_language_label="English (英語)",
     )
     assert audio is None
     # The session was created but synthesize was never called.
@@ -423,7 +446,7 @@ def test_generate_full_pipeline_other_lang_without_override_returns_error():
         bridge_sample_text="...",
         output_mode=OUTPUT_FULL_PIPELINE,
         target_text="Hi",
-        target_language_label="Other (free input)",
+        target_language_label=OMNI_OTHER_LABEL,
         target_language_free="   ",
     )
     assert audio is None

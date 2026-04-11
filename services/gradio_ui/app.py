@@ -41,6 +41,7 @@ import gradio as gr
 
 from .client import (
     OMNI_COMMON_LANGUAGES,
+    OMNI_OTHER_LABEL,
     OUTPUT_FULL_PIPELINE,
     OUTPUT_QWEN_ONLY,
     QWEN_BRIDGE_LANGUAGES,
@@ -200,11 +201,11 @@ def build_ui() -> gr.Blocks:
                     )
                     target_language_label = gr.Dropdown(
                         choices=[lbl for lbl, _ in OMNI_COMMON_LANGUAGES],
-                        value="English",
+                        value="English (英語)",
                         label="Target language",
                         info=(
                             "Pick from common OmniVoice languages, or"
-                            " choose 'Other (free input)' to type any"
+                            f" choose '{OMNI_OTHER_LABEL}' to type any"
                             " OmniVoice language name / ISO code."
                         ),
                     )
@@ -248,7 +249,7 @@ def build_ui() -> gr.Blocks:
         )
 
         def _toggle_free_lang(label: str):
-            return gr.update(visible=label == "Other (free input)")
+            return gr.update(visible=label == OMNI_OTHER_LABEL)
 
         target_language_label.change(
             _toggle_free_lang,
