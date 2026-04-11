@@ -94,8 +94,10 @@ voice-design-research/
 │   └── schemas.py            ← Pydantic contracts (imported by every service)
 ├── services/
 │   ├── qwen_tts/
-│   │   ├── main.py           ← FastAPI app; /healthz, /design
-│   │   └── requirements.txt
+│   │   ├── main.py                 ← FastAPI app; /healthz, /design
+│   │   ├── backend.py              ← Protocol + RealQwen3TTSBackend (Phase 2)
+│   │   ├── requirements.txt        ← framework deps (CPU-safe)
+│   │   └── requirements-model.txt  ← model deps (GPU, transformers 4.57)
 │   ├── omnivoice/
 │   │   ├── main.py           ← FastAPI app; /healthz, /clone, /design
 │   │   └── requirements.txt
@@ -114,31 +116,65 @@ voice-design-research/
     └── OmniVoice/            ← upstream snapshot
 ```
 
-## Skeleton-mode vs. Phase 2 inference
+## Skeleton vs. real inference
 
-Both model services default to `*_SKELETON=1`, in which they start
-without loading any model and return `503` / `501` for inference
-endpoints. This is what allows the test suite to run without a GPU or
-ML dependencies.
+Each model service ships with a `Backend` Protocol plus two
+implementations:
 
-To enable real inference (Phase 2):
+| Service | Protocol | Real backend | Test backend |
+|---|---|---|---|
+| `qwen_tts` | `Qwen3TTSBackend` | `RealQwen3TTSBackend` (Phase 2 ✅) | `FakeQwen3TTSBackend` in tests |
+| `omnivoice` | TODO (Phase 2) | TODO | TODO |
+
+The FastAPI handlers only depend on the Protocol, so:
+
+- **CPU-only hosts** (including this CI environment) install just
+  `requirements.txt`, which pulls fastapi/uvicorn/numpy/soundfile.
+  The real backend's `__init__` imports torch / qwen-tts lazily so the
+  module loads cleanly.
+- **GPU hosts** additionally install `requirements-model.txt`
+  (`qwen-tts`, optional `flash-attn`) and start the service with
+  `QWEN_TTS_SKELETON=0` to trigger the real backend in lifespan.
+- **Unit tests** call `set_backend(FakeQwen3TTSBackend())` before
+  constructing the TestClient so lifespan leaves the injected fake
+  alone.
+
+### Start the Qwen3-TTS service for real inference
 
 ```bash
-# In the qwen_tts container:
-pip install qwen-tts                     # pins transformers==4.57.3
-pip install flash-attn --no-build-isolation
-export QWEN_TTS_SKELETON=0
-uvicorn services.qwen_tts.main:app --port 8001
+cd voice-design-research/services/qwen_tts
+pip install -r requirements.txt
+pip install -r requirements-model.txt
+pip install flash-attn --no-build-isolation   # optional but recommended
 
-# In a SEPARATE omnivoice container:
-pip install omnivoice                    # needs transformers>=5.3.0
+QWEN_TTS_SKELETON=0 \
+QWEN_TTS_MODEL_PATH=Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign \
+QWEN_TTS_DEVICE=cuda:0 \
+uvicorn services.qwen_tts.main:app --host 0.0.0.0 --port 8001
+```
+
+Environment variables read by the service:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QWEN_TTS_SKELETON` | `1` | Skip model loading; /design returns 503 |
+| `QWEN_TTS_MODEL_PATH` | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | HF repo id or local path |
+| `QWEN_TTS_DEVICE` | `cuda:0` | Torch `device_map` target |
+| `QWEN_TTS_DTYPE` | `bfloat16` | One of `bfloat16`, `float16`, `float32` |
+| `QWEN_TTS_ATTN_IMPL` | `flash_attention_2` | Passed through to `from_pretrained` |
+
+### Start the OmniVoice service (still Phase 1 skeleton)
+
+```bash
+# In a SEPARATE environment from qwen_tts.
+pip install omnivoice
 export OMNIVOICE_SKELETON=0
 uvicorn services.omnivoice.main:app --port 8002
 ```
 
-Phase 2 will uncomment the real `from_pretrained(...)` / `generate(...)`
-calls that currently live inside the docstrings of each service's
-`lifespan` and handler functions.
+Phase 2 for the OmniVoice side will mirror the Qwen3-TTS approach:
+an `OmniVoiceBackend` Protocol, a `RealOmniVoiceBackend` wrapping
+`omnivoice.OmniVoice`, and a `FakeOmniVoiceBackend` for tests.
 
 ## Running the tests
 

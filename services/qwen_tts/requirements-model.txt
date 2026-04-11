@@ -1,0 +1,16 @@
+# Model dependencies for Phase 2 real inference.
+#
+# IMPORTANT: qwen-tts pins transformers==4.57.3 and accelerate==1.12.0,
+# which are INCOMPATIBLE with the omnivoice service (transformers>=5.3.0).
+# Keep this service in its own virtualenv / container.
+#
+# Install order (on a GPU host):
+#
+#     pip install -r requirements.txt
+#     pip install -r requirements-model.txt
+#     pip install flash-attn --no-build-isolation   # optional but recommended
+#
+#     QWEN_TTS_SKELETON=0 \
+#     uvicorn services.qwen_tts.main:app --host 0.0.0.0 --port 8001
+
+qwen-tts

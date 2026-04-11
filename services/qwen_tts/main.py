@@ -1,18 +1,22 @@
-"""FastAPI wrapper around the Qwen3-TTS VoiceDesign model.
+"""FastAPI wrapper around the Qwen3-TTS VoiceDesign model (Phase 2).
 
-This service exists to isolate the ``transformers==4.57.3`` dependency
-required by Qwen3-TTS from the ``transformers>=5.3.0`` required by
-OmniVoice. The orchestrator calls this service over HTTP.
+This service isolates the ``transformers==4.57.3`` dependency required
+by Qwen3-TTS from the ``transformers>=5.3.0`` required by OmniVoice. The
+orchestrator calls it over HTTP.
 
-Run:
+Run in production (requires GPU + ``qwen-tts`` installed):
+    QWEN_TTS_SKELETON=0 \
     uvicorn services.qwen_tts.main:app --host 0.0.0.0 --port 8001
 
-Phase 1 note: the FastAPI routing and response marshalling are wired up,
-but the model loading and generate calls are TODO placeholders so the
-skeleton can be reviewed and tested without a GPU.
+Run in skeleton mode (no model load, all /design calls return 503):
+    uvicorn services.qwen_tts.main:app --host 0.0.0.0 --port 8001
+
+For unit tests, call ``set_backend(FakeQwen3TTSBackend())`` instead of
+letting the lifespan load a real model.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -30,51 +34,74 @@ from shared.schemas import (
     QwenDesignResponse,
 )
 
+from .backend import Qwen3TTSBackend
+
 logger = logging.getLogger(__name__)
 
 MODEL_PATH = os.environ.get(
     "QWEN_TTS_MODEL_PATH", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 )
 DEVICE = os.environ.get("QWEN_TTS_DEVICE", "cuda:0")
+DTYPE = os.environ.get("QWEN_TTS_DTYPE", "bfloat16")
+ATTN_IMPL = os.environ.get("QWEN_TTS_ATTN_IMPL", "flash_attention_2")
 
-# Populated in the lifespan; ``None`` in skeleton mode.
-_model = None
+# Module-level backend handle. Populated by either ``set_backend`` (tests)
+# or the ``lifespan`` handler (production).
+_backend: Optional[Qwen3TTSBackend] = None
+
+
+def set_backend(backend: Optional[Qwen3TTSBackend]) -> None:
+    """Install (or clear) the backend explicitly.
+
+    Tests call this to inject a ``FakeQwen3TTSBackend``. In production
+    the lifespan handler loads ``RealQwen3TTSBackend`` instead.
+    """
+    global _backend
+    _backend = backend
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _model
-    if os.environ.get("QWEN_TTS_SKELETON", "1") == "1":
-        logger.warning(
-            "qwen_tts service started in skeleton mode "
-            "(QWEN_TTS_SKELETON=1). Model is NOT loaded."
-        )
-        yield
-        return
+    """Load the real Qwen3-TTS model unless skeleton mode is active.
 
-    # Phase 2 — real loader. Kept commented so the skeleton runs without
-    # torch / transformers installed.
-    #
-    # import torch
-    # from qwen_tts import Qwen3TTSModel
-    # _model = Qwen3TTSModel.from_pretrained(
-    #     MODEL_PATH,
-    #     device_map=DEVICE,
-    #     dtype=torch.bfloat16,
-    #     attn_implementation="flash_attention_2",
-    # )
-    # logger.info("Qwen3-TTS VoiceDesign model loaded from %s", MODEL_PATH)
-    raise RuntimeError(
-        "Phase 2 loader not yet implemented. Set QWEN_TTS_SKELETON=1 to "
-        "run in skeleton mode."
-    )
-    yield  # pragma: no cover
-    _model = None
+    Respects three states:
+        1. ``_backend`` already set (via ``set_backend``): leave it alone.
+        2. ``QWEN_TTS_SKELETON=1`` (default): do not load anything.
+        3. Otherwise: construct ``RealQwen3TTSBackend`` from env vars.
+    """
+    global _backend
+    skeleton = os.environ.get("QWEN_TTS_SKELETON", "1") == "1"
+
+    if _backend is not None:
+        logger.info("lifespan: using pre-installed backend, skipping load")
+    elif skeleton:
+        logger.warning(
+            "lifespan: skeleton mode (QWEN_TTS_SKELETON=1); "
+            "/design will return 503 until a backend is installed"
+        )
+    else:
+        # Import the real backend lazily so the module stays importable
+        # on CPU-only hosts where torch / qwen-tts are absent.
+        from .backend import RealQwen3TTSBackend
+
+        _backend = RealQwen3TTSBackend(
+            model_path=MODEL_PATH,
+            device=DEVICE,
+            dtype_str=DTYPE,
+            attn_implementation=ATTN_IMPL,
+        )
+
+    try:
+        yield
+    finally:
+        # The model is expensive to reload; keep it loaded for the entire
+        # process lifetime. Tests clear it explicitly via set_backend(None).
+        pass
 
 
 app = FastAPI(
     title="Qwen3-TTS Service",
-    version="0.1.0",
+    version="0.2.0",
     description="Free-form natural-language voice design using Qwen3-TTS.",
     lifespan=lifespan,
     responses={503: {"model": ErrorResponse}},
@@ -85,8 +112,9 @@ app = FastAPI(
 def healthz():
     return {
         "status": "ok",
-        "model_loaded": _model is not None,
+        "backend_loaded": _backend is not None,
         "model_path": MODEL_PATH,
+        "device": DEVICE,
         "supported_languages": sorted(QWEN_SUPPORTED_LANGUAGES),
     }
 
@@ -96,16 +124,15 @@ def healthz():
     response_model=QwenDesignResponse,
     responses={
         400: {"model": ErrorResponse},
-        501: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
 )
-def design(req: QwenDesignRequest) -> QwenDesignResponse:
+async def design(req: QwenDesignRequest) -> QwenDesignResponse:
     """Generate speech from a free-form natural-language voice description.
 
     This is the core of the integration: the orchestrator calls this
-    endpoint to produce a short reference audio that will later be passed
-    to OmniVoice's voice cloning.
+    endpoint to produce a short reference audio that will later be
+    passed to OmniVoice's voice cloning.
     """
     if req.language not in QWEN_SUPPORTED_LANGUAGES:
         raise HTTPException(
@@ -116,41 +143,32 @@ def design(req: QwenDesignRequest) -> QwenDesignResponse:
             ),
         )
 
-    if _model is None:
+    backend = _backend
+    if backend is None:
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded (skeleton mode). Set QWEN_TTS_SKELETON=0 "
-                   "and install qwen-tts to enable real inference.",
+            detail=(
+                "Qwen3-TTS backend not loaded. Set QWEN_TTS_SKELETON=0 and "
+                "install 'qwen-tts' to enable real inference, or call "
+                "set_backend() from tests."
+            ),
         )
 
-    # Phase 2 — real inference. The imports are lazy to keep the module
-    # importable without torch installed.
-    #
-    # import torch
-    # generate_kwargs = {}
-    # if req.seed is not None:
-    #     torch.manual_seed(req.seed)
-    # wavs, sr = _model.generate_voice_design(
-    #     text=req.text,
-    #     language=req.language,
-    #     instruct=req.instruct,
-    #     **generate_kwargs,
-    # )
-    # return QwenDesignResponse(
-    #     audio=_wav_to_payload(wavs[0], sr),
-    # )
-    raise HTTPException(
-        status_code=501,
-        detail="Phase 2 inference path not yet implemented.",
+    # Qwen3-TTS inference is a synchronous / blocking CUDA call; run it
+    # on the default executor so the FastAPI event loop stays responsive
+    # when multiple requests queue up.
+    wav, sr = await asyncio.to_thread(
+        backend.generate_voice_design,
+        req.text,
+        req.language,
+        req.instruct,
+        req.seed,
     )
+    return QwenDesignResponse(audio=_wav_to_payload(wav, sr))
 
 
 def _wav_to_payload(wav, sr: int) -> AudioPayload:
-    """Serialise a numpy waveform into an ``AudioPayload``.
-
-    Imported lazily to avoid requiring soundfile/numpy at skeleton time.
-    """
-    import numpy as np  # noqa: F401
+    """Serialise a numpy waveform into an :class:`AudioPayload`."""
     import soundfile as sf
 
     buf = io.BytesIO()
