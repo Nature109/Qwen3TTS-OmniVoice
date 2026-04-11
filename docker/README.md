@@ -1,21 +1,22 @@
 # docker/ — containerized voice-design-research stack
 
-Full-stack Docker setup for running the three services plus Redis
-with one command. The three services each live in their own image
-because the Qwen3-TTS and OmniVoice containers cannot share a Python
-environment (see [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)).
+Full-stack Docker setup for running four services plus Redis with
+one command. Each service lives in its own image because the
+Qwen3-TTS and OmniVoice containers cannot share a Python environment
+(see [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `qwen_tts.Dockerfile` | Qwen3-TTS service image (GPU, `transformers==4.57.3`) |
+| `qwen_tts.Dockerfile` | Qwen3-TTS service image (GPU, `transformers==4.57.3`). VoiceDesign always, Base+CustomVoice opt-in via `QWEN_TTS_CLONE_REFINE_ENABLED=1` |
 | `omnivoice.Dockerfile` | OmniVoice service image (GPU, `transformers>=5.3.0`) |
 | `orchestrator.Dockerfile` | Orchestrator image (CPU only, `python:3.11-slim`) |
-| `docker-compose.yml` | Production stack (GPU + Redis + 3 services) |
+| `gradio_ui.Dockerfile` | Gradio UI front-end image (CPU only, `python:3.11-slim` + libsndfile1) |
+| `docker-compose.yml` | Production stack (GPU + Redis + 4 services) |
 | `docker-compose.cpu.yml` | Override that runs the stack without GPUs (skeleton mode) |
 
-The `.dockerignore` at the repo root applies to all three builds.
+The `.dockerignore` at the repo root applies to all builds.
 
 ## Quick start (GPU host)
 
@@ -26,22 +27,44 @@ docker compose -f docker/docker-compose.yml up --build
 
 This will:
 
-1. Build `vdr-qwen-tts`, `vdr-omnivoice`, and `vdr-orchestrator` from
-   the Dockerfiles in this directory.
+1. Build `vdr-qwen-tts`, `vdr-omnivoice`, `vdr-orchestrator`, and
+   `vdr-gradio-ui` from the Dockerfiles in this directory.
 2. Start `redis`, `qwen_tts`, and `omnivoice` in parallel.
-3. Wait for all three healthchecks to pass.
+3. Wait for the backends' healthchecks to pass.
 4. Start `orchestrator` once the backends are healthy.
+5. Start `gradio_ui` once the orchestrator is healthy.
 
 Once the stack reports healthy:
 
 ```bash
-curl http://localhost:8000/healthz
-curl http://localhost:8001/healthz
-curl http://localhost:8002/healthz
+curl http://localhost:8000/healthz          # orchestrator
+curl http://localhost:8001/healthz          # qwen_tts
+curl http://localhost:8002/healthz          # omnivoice
+open  http://localhost:7860                 # Gradio UI in a browser
 ```
 
-For the end-to-end smoke test walkthrough, see
-[`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) § 6.2.
+For the end-to-end smoke test walkthroughs see
+[`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) § 6.2 (Design
+session via curl), § 6.3 (Upload → Refine / Option E) and § 6.4
+(Gradio UI workflow).
+
+### Upload → Refine (Option E)
+
+The Upload flow is opt-in because it loads two extra Qwen3-TTS
+checkpoints (Base for the speaker encoder, CustomVoice for
+instruct-conditioned synthesis). In `docker-compose.yml`, flip the
+`qwen_tts` service environment:
+
+```yaml
+environment:
+  QWEN_TTS_CLONE_REFINE_ENABLED: "1"
+```
+
+…and expect the qwen_tts container to need an additional ~8 GB of
+VRAM. The Gradio UI's **Upload (reference audio)** source mode
+depends on this flag; without it the orchestrator's
+`POST /voice/sessions/upload` returns 503 and the UI shows the
+error in its status panel.
 
 ## Quick start (CPU smoke test, no GPU)
 

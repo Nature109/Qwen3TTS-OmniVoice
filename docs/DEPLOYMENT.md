@@ -1,9 +1,20 @@
 # Deployment Guide (GPU Environment)
 
-This document covers how to take the Phase 2 skeleton from a CPU-only
+This document covers how to take the CPU-only skeleton from a
 development host and run it against real Qwen3-TTS and OmniVoice
-models on a GPU host. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the
-service layout and [`SPECS.md`](SPECS.md) for model-level details.
+models on a GPU host. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for
+the service layout (Design / Upload flows, source-aware refine,
+Gradio UI) and [`SPECS.md`](SPECS.md) for model-level details.
+
+The stack consists of five containers:
+
+| Container | Purpose | GPU |
+|---|---|---|
+| `redis` | Session store + ref-audio cache | — |
+| `qwen_tts` | Qwen3-TTS (VoiceDesign; optionally Base+CustomVoice) | ✅ |
+| `omnivoice` | OmniVoice multilingual clone | ✅ |
+| `orchestrator` | FastAPI bridge, session lifecycle | — |
+| `gradio_ui` | Web front-end on port 7860 | — |
 
 ## 0. TL;DR — Docker Compose
 
@@ -14,11 +25,14 @@ cd voice-design-research
 docker compose -f docker/docker-compose.yml up --build
 ```
 
-This brings up Redis, both ML services, and the orchestrator. Once
-all four healthchecks pass:
+This brings up Redis, both ML services, the orchestrator, and the
+Gradio UI. Once all healthchecks pass:
 
 ```bash
-curl http://localhost:8000/healthz
+curl http://localhost:8000/healthz          # orchestrator
+curl http://localhost:8001/healthz          # qwen_tts
+curl http://localhost:8002/healthz          # omnivoice
+open  http://localhost:7860                 # Gradio UI in a browser
 ```
 
 For a CPU-only smoke test (no GPU, both ML services skeletoned):

@@ -1,36 +1,65 @@
-# Architecture (Phase 1)
+# Architecture
 
-This document describes the service layout introduced in Phase 1.
-It complements [`SPECS.md`](SPECS.md), which covers licensing and model APIs.
+This document describes the service layout of the full stack
+(Phase 1–4 + Option E + Gradio UI). It complements
+[`SPECS.md`](SPECS.md), which covers licensing and model APIs, and
+[`DEPLOYMENT.md`](DEPLOYMENT.md), which covers how to run everything
+on a GPU host.
 
 ## Service boundary
 
 ```
 ┌───────────────────────────────────────────────────────────────┐
-│                       client (CLI / web UI)                   │
-└──────────────────────────────┬────────────────────────────────┘
-                               │ HTTP (JSON)
-                               v
+│                 client (browser or CLI / curl)                │
+└──────────────────────────┬────────────────────────────────────┘
+                           │ HTTP
+                           v
 ┌───────────────────────────────────────────────────────────────┐
-│                    services/orchestrator                      │
+│                   services/gradio_ui (7860)                   │
 │                                                               │
-│  • VoiceSession lifecycle (create / refine / synthesize)      │
-│  • InMemorySessionStore (pluggable via SessionStore Protocol) │
+│  • Single-page Gradio Blocks UI                               │
+│  • Source mode: Design (zero-shot) / Upload (Option E)        │
+│  • Output mode: Qwen only / Full pipeline (→ OmniVoice)       │
+│  • Language dropdowns (10 Qwen bridge + 34 OmniVoice target)  │
+│  • CPU only; talks exclusively to the orchestrator            │
+└──────────────────────────┬────────────────────────────────────┘
+                           │ HTTP (JSON)
+                           v
+┌───────────────────────────────────────────────────────────────┐
+│                    services/orchestrator (8000)               │
+│                                                               │
+│  • VoiceSession lifecycle                                     │
+│      POST /voice/sessions         (design session)            │
+│      POST /voice/sessions/upload  (upload session, Option E)  │
+│      GET  /voice/sessions/{id}                                │
+│      GET  /voice/sessions/{id}/ref_audio  (Qwen stage only)   │
+│      POST /voice/sessions/{id}/refine                         │
+│      POST /voice/sessions/{id}/synthesize                     │
+│      DELETE /voice/sessions/{id}                              │
+│  • source-aware refine dispatch: design → /design,            │
+│    upload → /clone_refine                                     │
+│  • InMemorySessionStore or RedisSessionStore (Protocol-based) │
 │  • Thin httpx clients for the two backends                    │
 │  • No ML dependencies — runs on CPU only                      │
 └────────────┬─────────────────────────────────┬────────────────┘
              │                                 │
              │ POST /design                    │ POST /clone
+             │ POST /extract_speaker_embedding │
+             │ POST /clone_refine              │
              v                                 v
-┌──────────────────────────┐      ┌────────────────────────────┐
-│ services/qwen_tts        │      │ services/omnivoice         │
-│                          │      │                            │
-│ env: transformers==4.57.3│      │ env: transformers>=5.3.0   │
-│ model: Qwen3-TTS-12Hz    │      │ model: k2-fsa/OmniVoice    │
-│        -1.7B-VoiceDesign │      │                            │
-│                          │      │                            │
-│ GPU: ~8-12 GB            │      │ GPU: ~6-10 GB              │
-└──────────────────────────┘      └────────────────────────────┘
+┌──────────────────────────────┐   ┌────────────────────────────┐
+│ services/qwen_tts (8001)     │   │ services/omnivoice (8002)  │
+│                              │   │                            │
+│ env: transformers==4.57.3    │   │ env: transformers>=5.3.0   │
+│ models: VoiceDesign (always) │   │ model: k2-fsa/OmniVoice    │
+│   + Base + CustomVoice       │   │                            │
+│   (opt-in via                │   │ 646-language clone output  │
+│    QWEN_TTS_CLONE_REFINE_    │   │                            │
+│    ENABLED=1)                │   │                            │
+│                              │   │                            │
+│ GPU: ~8-12 GB (VoiceDesign   │   │ GPU: ~6-10 GB              │
+│   only) / ~16-20 GB (all 3)  │   │                            │
+└──────────────────────────────┘   └────────────────────────────┘
 ```
 
 Process isolation is not optional: `transformers==4.57.3` (Qwen3-TTS)
@@ -169,10 +198,17 @@ voice-design-research/
 ├── shared/
 │   ├── __init__.py
 │   └── schemas.py            ← Pydantic contracts (imported by every service)
+│                               VoiceSession (source=design|upload, spk_emb),
+│                               QwenDesign/CloneRefine/ExtractEmbedding,
+│                               VoiceSessionUploadRequest, OmniClone*.
 ├── services/
 │   ├── qwen_tts/
-│   │   ├── main.py                 ← FastAPI app; /healthz, /design
-│   │   ├── backend.py              ← Protocol + RealQwen3TTSBackend (Phase 2)
+│   │   ├── main.py                 ← FastAPI app; /healthz, /design,
+│   │   │                             /extract_speaker_embedding, /clone_refine
+│   │   ├── backend.py              ← Qwen3TTSBackend Protocol +
+│   │   │                             RealQwen3TTSBackend (loads VoiceDesign
+│   │   │                             always; Base+CustomVoice opt-in) +
+│   │   │                             _SlotPool for runtime speaker injection
 │   │   ├── requirements.txt        ← framework deps (CPU-safe)
 │   │   └── requirements-model.txt  ← model deps (GPU, transformers 4.57)
 │   ├── omnivoice/
@@ -180,16 +216,43 @@ voice-design-research/
 │   │   ├── backend.py              ← Protocol + RealOmniVoiceBackend (Phase 2)
 │   │   ├── requirements.txt        ← framework deps (CPU-safe)
 │   │   └── requirements-model.txt  ← model deps (GPU, transformers 5.3+)
-│   └── orchestrator/
-│       ├── main.py           ← FastAPI app; session endpoints
-│       ├── clients.py        ← httpx-based backend clients + Protocols
-│       ├── session_store.py  ← InMemorySessionStore + SessionStore Protocol
-│       └── requirements.txt
-├── tests/
-│   └── test_orchestrator_mock.py   ← 8 passing tests, no GPU needed
+│   ├── orchestrator/
+│   │   ├── main.py           ← FastAPI app; session endpoints
+│   │   │                       (Design + Upload, source-aware refine)
+│   │   ├── clients.py        ← httpx-based backend clients + Protocols
+│   │   │                       (QwenTTSClient: design / extract_speaker_embedding
+│   │   │                        / clone_refine; OmniVoiceClient: clone)
+│   │   ├── session_store.py  ← InMemorySessionStore + RedisSessionStore
+│   │   │                       + SessionStore Protocol (both accept
+│   │   │                        source, speaker_embedding_b64 kwargs)
+│   │   └── requirements.txt
+│   └── gradio_ui/
+│       ├── __init__.py
+│       ├── app.py                  ← gr.Blocks layout (imports client.py)
+│       ├── client.py               ← OrchestratorClient + generate() handler
+│       │                             + language tables (pure-Python, no gradio
+│       │                             import, unit-testable)
+│       └── requirements.txt        ← gradio, httpx, numpy, soundfile
+├── tests/                           77 tests total, all CPU-only
+│   ├── test_gradio_ui_client.py    17 tests — client.py pure logic +
+│   │                                  FakeOrchestratorClient dispatch matrix
+│   ├── test_omnivoice_service.py   13 tests
+│   ├── test_orchestrator_mock.py   17 tests — Design + Upload + ref_audio
+│   ├── test_qwen_tts_service.py    14 tests — Design + clone_refine +
+│   │                                  extract_speaker_embedding
+│   └── test_redis_session_store.py 16 tests — Upload source round-trip
+├── docker/
+│   ├── qwen_tts.Dockerfile
+│   ├── omnivoice.Dockerfile
+│   ├── orchestrator.Dockerfile
+│   ├── gradio_ui.Dockerfile
+│   ├── docker-compose.yml          ← 4 services + Redis
+│   └── docker-compose.cpu.yml      ← GPU-less skeleton override
 ├── docs/
 │   ├── SPECS.md
-│   └── ARCHITECTURE.md       ← this file
+│   ├── ARCHITECTURE.md       ← this file
+│   ├── DEPLOYMENT.md
+│   └── HANDOFF.md            ← handoff for new Claude Code / Codex sessions
 └── upstream/
     ├── Qwen3-TTS/            ← upstream snapshot
     └── OmniVoice/            ← upstream snapshot
@@ -202,8 +265,9 @@ implementations:
 
 | Service | Protocol | Real backend | Test backend |
 |---|---|---|---|
-| `qwen_tts` | `Qwen3TTSBackend` | `RealQwen3TTSBackend` (Phase 2 ✅) | `FakeQwen3TTSBackend` in tests |
-| `omnivoice` | `OmniVoiceBackend` | `RealOmniVoiceBackend` (Phase 2 ✅) | `FakeOmniVoiceBackend` in tests |
+| `qwen_tts` | `Qwen3TTSBackend` | `RealQwen3TTSBackend` — VoiceDesign always, Base+CustomVoice opt-in via `QWEN_TTS_CLONE_REFINE_ENABLED=1` | `FakeQwen3TTSBackend` in `tests/test_qwen_tts_service.py` |
+| `omnivoice` | `OmniVoiceBackend` | `RealOmniVoiceBackend` | `FakeOmniVoiceBackend` in `tests/test_omnivoice_service.py` |
+| `gradio_ui` | `OrchestratorClient` (duck-typed) | httpx-backed `OrchestratorClient` in `services/gradio_ui/client.py` | `FakeOrchestratorClient` in `tests/test_gradio_ui_client.py` |
 
 The FastAPI handlers only depend on the Protocol, so:
 
@@ -283,11 +347,24 @@ troubleshooting), see [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 ```bash
 cd voice-design-research
-pip install -r services/orchestrator/requirements.txt pytest pytest-asyncio
+pip install -r services/orchestrator/requirements.txt \
+            -r services/qwen_tts/requirements.txt \
+            -r services/omnivoice/requirements.txt \
+            -r services/gradio_ui/requirements.txt \
+            pytest pytest-asyncio
 python -m pytest tests/ -v
 ```
 
-Expected: `8 passed`.
+Expected: `77 passed` (as of the Gradio UI + Option E merge). None of
+the tests require a GPU; every real ML call is intercepted via the
+`*Backend` / `OrchestratorClient` fakes. See individual test files
+for the test-count breakdown in the "Module layout" tree above.
+
+Note: the Gradio client tests (`tests/test_gradio_ui_client.py`)
+deliberately import only from `services/gradio_ui/client.py`, not
+from `app.py`, so they run without `gradio` installed. Only install
+`services/gradio_ui/requirements.txt` if you want to actually launch
+the UI in a browser.
 
 ## Session store (Phase 3)
 

@@ -323,3 +323,139 @@ class VoiceSession:
 - OmniVoice HF: https://huggingface.co/k2-fsa/OmniVoice
 - OmniVoice Paper: https://arxiv.org/abs/2604.00688
 - OmniVoice Demo Page: https://zhu-han.github.io/omnivoice
+
+---
+
+## 追補: Option E — 参照音声 + 自由形式 instruct による refine 経路
+
+> 追記日: 2026-04-11 (Gradio UI merge 後)
+
+このセクションは § 7 「『もっと元気に』追加プロンプト補正の設計」の
+後続発見で、**ユーザーが自分の声をアップロードして、自然言語 instruct
+で反復的に補正する**ユースケースを OmniVoice の属性ベース Voice Design
+に頼らず実現する方法。
+
+### 発見の経緯
+
+OmniVoice の `instruct` パラメータは以下の閉じた語彙だけを受け付け、
+それ以外の文字列は `upstream/OmniVoice/omnivoice/models/omnivoice.py:1335`
+付近のバリデーションで棄却される:
+
+```
+gender = male|female
+age = child|teenager|young adult|middle-aged|elderly
+pitch = very low|low|moderate|high|very high
+style = whisper
+English accent = american|british|…
+Chinese dialect = 四川话|陕西话|…
+```
+
+このため「もっとハスキーに」のような自由形式プロンプトを
+OmniVoice 側で受け付けるのは不可能。一方で Qwen3-TTS の Base モデル
+(clone) には `instruct` パラメータ自体が存在せず、VoiceDesign は
+音声入力を受け付けない。**一見すると、"参照音声 + 自由形式 instruct"
+という要件はどの単一モデルでも満たせない**ように見える。
+
+しかし、Qwen3-TTS リポジトリの finetuning script を読むと、**Base
+モデルの `speaker_encoder` (ECAPA-TDNN) が生成する speaker embedding
+を、CustomVoice モデルの `codec_embedding.weight[slot]` にそのまま
+代入する**パターンが実際に使われていることが判明した:
+
+```python
+# upstream/Qwen3-TTS/finetuning/sft_12hz.py:82
+speaker_embedding = model.speaker_encoder(ref_mels.to(...)).detach()
+
+# 同 155-156
+weight = state_dict['talker.model.codec_embedding.weight']
+state_dict['talker.model.codec_embedding.weight'][3000] = \
+    target_speaker_embedding[0].detach().to(weight.device).to(weight.dtype)
+```
+
+つまり:
+
+- Base モデルの speaker_encoder の出力 (ECAPA-TDNN)
+- CustomVoice モデルの codec_embedding スロット
+
+は**完全に同じ表現空間**を共有している。形状も dtype も互換。
+既存のプリセット話者 (Vivian, Ryan, Uncle_Fu …) もこの仕組みで
+登録されており、CustomVoice の推論時は `talker.get_input_embeddings()
+(spk_id)` (== `talker.model.codec_embedding`、
+`modeling_qwen3_tts.py:1441, 1447-1448`) を通して同じ table から
+引いている (`modeling_qwen3_tts.py:2095`)。
+
+### 実行時スロット注入の仕組み
+
+これを**推論時・メモリ上・リクエスト単位**で再現すれば、
+fine-tuning 無しで任意のユーザー音声に対して CustomVoice を走らせ、
+自由形式 instruct と併用できる。`services/qwen_tts/backend.py` の
+`RealQwen3TTSBackend.clone_refine` がこれを実装している:
+
+1. Base モデル (`self._base_model`) の `extract_speaker_embedding` を
+   呼んで 1-D float32 の speaker embedding を取得。
+2. スロット pool (デフォルト 3000–3099) から1つ割り当て。
+3. グローバル `threading.Lock()` を取得し、以下を順に実施:
+   - `cvoice.model.talker.model.codec_embedding.weight[slot] = spk_emb`
+   - `cvoice.model.config.talker_config.spk_id[name] = slot`
+   - `cvoice.model.config.talker_config.spk_is_dialect[name] = False`
+     (`modeling_qwen3_tts.py:2120` が Chinese/auto 言語時に無条件で
+     参照するため、欠如すると KeyError)
+   - `cvoice.generate_custom_voice(text, language, speaker=name,
+     instruct=instruct)` を実行
+4. 終わったら spk_id / spk_is_dialect からエントリを pop し、スロットを
+   pool に返却。weight 側の行はそのまま残して次回の割り当て時に上書き。
+
+`supported_speakers` は `self.config.talker_config.spk_id.keys()`
+(`modeling_qwen3_tts.py:1830`) でキャプチャされた dict_keys のライブ
+ビューなので、同じ dict オブジェクトを in-place 変更すれば即座に
+検知される。`_validate_speakers` は呼び出しごとに set を作り直すため
+(`qwen3_tts_model.py:132-138`)、キャッシュによる衝突もない。
+
+### アーキテクチャ的含意
+
+| 観点 | 状況 |
+|---|---|
+| ライセンス | Apache 2.0 — 変更と再配布 OK |
+| 変更コード | upstream 側は**無改変**、`RealQwen3TTSBackend` での runtime mutation のみ |
+| 言語カバレッジ | bridge 側は Qwen 10 言語、最終出力は OmniVoice 646 言語 |
+| 品質 | 未検証 (下記の懸念) |
+| VRAM コスト | VoiceDesign + Base + CustomVoice で追加 ~8 GB。opt-in |
+
+### 懸念と必要な実機検証
+
+最大の未検証点は、**CustomVoice が 9 プリセット話者で訓練されている
+ため、任意の ECAPA-TDNN embedding に対して zero-shot 汎化するか**
+が upstream の論文/実験で明示されていないこと。finetuning script の
+存在は「新しい話者を登録するには training が必要」を示唆するが、
+それは品質のチューニングであって forward pass 自体は embedding の
+書き込みだけで走る。実際に intelligible な音声が出るかは GPU 実機で
+確かめる必要がある。
+
+検証手順は [`DEPLOYMENT.md`](DEPLOYMENT.md) § 6.3 に curl ベースで
+記載。evaluation checklist は以下の 3 つ:
+
+1. アップロード音声と baseline 出力が同一話者として聞こえるか
+   (identity preservation)
+2. instruct ("more husky" 等) の効果が音声に反映されるか
+   (style control)
+3. 異なる最終言語 (OmniVoice) でも同一話者が保持されるか
+   (cross-language identity)
+
+1 が不合格なら、current な codec_embedding 書き込みだけでは
+汎化が足りないことを意味する。その場合のフォールバックは `docs/
+HANDOFF.md` § "Option E の実機検証が失敗した場合" を参照。
+
+### 関連ファイル
+
+- `services/qwen_tts/backend.py` — `RealQwen3TTSBackend.clone_refine`,
+  `_SlotPool`
+- `services/qwen_tts/main.py` — `/extract_speaker_embedding`,
+  `/clone_refine` エンドポイント
+- `services/orchestrator/main.py` — `POST /voice/sessions/upload`,
+  source-aware `refine_session`
+- `shared/schemas.py` — `VoiceSession.source`, `speaker_embedding_b64`,
+  `QwenCloneRefineRequest/Response`
+- `upstream/Qwen3-TTS/finetuning/sft_12hz.py:82, 155-156` — 発見の
+  根拠となった canonical なパターン
+- `upstream/Qwen3-TTS/qwen_tts/core/models/modeling_qwen3_tts.py:
+  1441, 1830, 2087-2106, 2120, 2171` — 推論時の codec_embedding
+  参照ポイント

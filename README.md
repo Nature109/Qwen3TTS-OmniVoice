@@ -24,22 +24,32 @@ voice-design-research/
 ├── .gitignore
 ├── docs/
 │   ├── SPECS.md         技術仕様書 (ライセンス・API・統合方針)
-│   ├── ARCHITECTURE.md  サービス構成とデータフロー
-│   └── DEPLOYMENT.md    GPU環境での起動手順・環境変数・トラブルシュート
+│   ├── ARCHITECTURE.md  サービス構成とデータフロー (Design/Upload両経路)
+│   ├── DEPLOYMENT.md    GPU環境での起動手順・環境変数・トラブルシュート
+│   └── HANDOFF.md       他セッション (Claude Code / Codex) への引き継ぎ資料
 ├── shared/
 │   └── schemas.py       Pydantic 共通スキーマ
 ├── services/
 │   ├── qwen_tts/        Qwen3-TTS FastAPI ラッパー (transformers 4.57 環境)
+│   │                    VoiceDesign + Option E (Base+CustomVoice) をサポート
 │   ├── omnivoice/       OmniVoice FastAPI ラッパー (transformers 5.3+ 環境)
-│   └── orchestrator/    セッション管理 + ブリッジロジック (ML依存なし)
+│   ├── orchestrator/    セッション管理 + ブリッジロジック (ML依存なし)
+│   │                    Design / Upload セッション両方をルーティング
+│   └── gradio_ui/       Gradio Webフロントエンド (CPU, ML依存なし)
 ├── docker/
 │   ├── qwen_tts.Dockerfile           CUDA + transformers 4.57
 │   ├── omnivoice.Dockerfile          CUDA + transformers 5.3+
 │   ├── orchestrator.Dockerfile       python:3.11-slim (CPU)
-│   ├── docker-compose.yml            フル本番構成 (GPU + Redis + 3サービス)
+│   ├── gradio_ui.Dockerfile          python:3.11-slim (CPU)
+│   ├── docker-compose.yml            フル本番構成 (GPU + Redis + 4サービス)
 │   ├── docker-compose.cpu.yml        GPU無し用 skeleton override
 │   └── README.md                     Docker使用方法
-├── tests/                  40 tests 全てCPUで実行可能
+├── tests/                  77 tests 全てCPUで実行可能
+│   ├── test_gradio_ui_client.py     17 tests (Gradio UI のピュアロジック)
+│   ├── test_omnivoice_service.py    13 tests
+│   ├── test_orchestrator_mock.py    17 tests (Design + Upload 両経路)
+│   ├── test_qwen_tts_service.py     14 tests (Design + clone_refine)
+│   └── test_redis_session_store.py  16 tests (Upload source round-trip 含む)
 └── upstream/
     ├── Qwen3-TTS/       https://github.com/QwenLM/Qwen3-TTS (Apache 2.0)
     └── OmniVoice/       https://github.com/k2-fsa/OmniVoice (Apache 2.0)
@@ -54,9 +64,9 @@ voice-design-research/
 - **Phase 2 — OmniVoice 側 (完了)**: `RealOmniVoiceBackend` + Protocol抽象化 + FakeBackendでのHTTP/ref audio/language検証
 - **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト
 - **Phase 4 (完了)**: 3サービスのDockerfile + docker-compose.yml (GPU + Redis) + CPU-only override、`docker compose up` で全スタック起動可能
-- **Option E: Upload → Refine (完了)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。
-- **Gradio UI (完了)**: `services/gradio_ui/` にGradioベースのWebフロントエンドを追加。Design(ゼロから) / Upload(参照音声から) のソース切替、Qwen-only / Qwen→OmniVoice パイプラインの出力切替、10言語(Qwen) + 34言語プリセット + 自由入力(OmniVoice) の言語選択。`docker compose up gradio_ui` で `http://localhost:7860` にアクセス可能。
-- **合計 76 tests passing** (GPU不要、CPU-only環境で実行可能)
+- **Option E: Upload → Refine (完了, 実験的)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。GPU実機での品質検証は [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) § 6.3 を参照。
+- **Gradio UI (完了)**: `services/gradio_ui/` にGradioベースのWebフロントエンドを追加。Design(ゼロから) / Upload(参照音声から) のソース切替、Qwen-only / Qwen→OmniVoice パイプラインの出力切替、10言語(Qwen) + 34言語プリセット(日本語注釈付き) + 自由入力(OmniVoice) の言語選択。`docker compose up gradio_ui` で `http://localhost:7860` にアクセス可能。
+- **合計 77 tests passing** (GPU不要、CPU-only環境で実行可能)
 
 全機能のテストは GPU なしで実行可能:
 ```bash
@@ -80,25 +90,41 @@ python -m pytest tests/ -v
 ## 統合アーキテクチャ (案A: 参照音声ブリッジ)
 
 ```
-[ユーザー自然言語 prompt]
-        │
-        v
-┌────────────────────────────┐
-│ Qwen3-TTS Service          │
-│ (env: transformers 4.57)   │
-│ generate_voice_design(...) │
-└─────────────┬──────────────┘
-              │ ref.wav (24 kHz, 3-10s)
-              v
-┌──────────────────────────────────┐
-│ OmniVoice Service                │
-│ (env: transformers 5.3+)         │
-│ create_voice_clone_prompt(...)   │
-│ generate(language="sw" 等)        │
-└─────────────┬────────────────────┘
-              v
-        出力 WAV (24 kHz, 任意言語)
+                      ┌───────────────────────────┐
+                      │ Gradio UI (port 7860)     │
+                      │ Design / Upload selector  │
+                      │ Qwen-only / Full-pipeline │
+                      │ 10 bridge + 34 target lang│
+                      └─────────────┬─────────────┘
+                                    │ HTTP
+                                    v
+                      ┌───────────────────────────┐
+                      │ Orchestrator (port 8000)  │
+                      │ Session CRUD + Redis      │
+                      │ source='design' / 'upload'│
+                      └──────┬───────────────┬────┘
+                             │               │
+          ┌──────────────────┘               └──────────────────┐
+          │ /design  or                                         │ /clone
+          │ /extract_speaker_embedding + /clone_refine          │
+          v                                                     v
+┌────────────────────────────┐              ┌──────────────────────────────┐
+│ Qwen3-TTS Service (8001)   │              │ OmniVoice Service (8002)     │
+│ (env: transformers 4.57)   │              │ (env: transformers 5.3+)     │
+│                            │              │                              │
+│ VoiceDesign (always)       │              │ create_voice_clone_prompt    │
+│ Base + CustomVoice (opt-in │─ ref.wav ──▶ │ generate(language="sw" …)    │
+│   via QWEN_TTS_CLONE_      │  24 kHz      │                              │
+│   REFINE_ENABLED=1)        │              │                              │
+└────────────────────────────┘              └──────────────┬───────────────┘
+                                                           v
+                                                    出力 WAV (24 kHz)
+                                                    646 言語の任意の1つ
 ```
+
+**Design session** は `VoiceDesign` + OmniVoice clone。**Upload session** (Option E) は
+`Base` でユーザー音声から speaker embedding を抽出し、`CustomVoice` の `codec_embedding`
+テーブルに runtime 注入して自由形式 instruct と併用。後段の OmniVoice は両経路で共通。
 
 ## ライセンス
 
