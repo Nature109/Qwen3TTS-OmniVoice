@@ -198,6 +198,10 @@ itself is responsible for only restricting the `bridge_language` used
 during reference-audio generation (which must be one of Qwen3-TTS's
 10 supported languages).
 
+For the full end-to-end GPU startup procedure (venv isolation,
+environment variables, health checks, curl-based smoke test, and
+troubleshooting), see [`DEPLOYMENT.md`](DEPLOYMENT.md).
+
 ## Running the tests
 
 ```bash

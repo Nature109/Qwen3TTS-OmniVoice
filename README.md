@@ -24,7 +24,8 @@ voice-design-research/
 ├── .gitignore
 ├── docs/
 │   ├── SPECS.md         技術仕様書 (ライセンス・API・統合方針)
-│   └── ARCHITECTURE.md  サービス構成とデータフロー (Phase 1)
+│   ├── ARCHITECTURE.md  サービス構成とデータフロー
+│   └── DEPLOYMENT.md    GPU環境での起動手順・環境変数・トラブルシュート
 ├── shared/
 │   └── schemas.py       Pydantic 共通スキーマ
 ├── services/
