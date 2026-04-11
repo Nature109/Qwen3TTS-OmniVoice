@@ -5,6 +5,7 @@
 #     qwen_tts      — Qwen3-TTS VoiceDesign model (GPU)
 #     omnivoice     — OmniVoice zero-shot cloning (GPU)
 #     orchestrator  — FastAPI bridge, CPU only
+#     gradio_ui     — Gradio front-end on port 7860, CPU only
 #
 # Usage:
 #     cd voice-design-research
@@ -154,6 +155,24 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+
+  gradio_ui:
+    build:
+      context: ..
+      dockerfile: docker/gradio_ui.Dockerfile
+    image: vdr-gradio-ui:latest
+    container_name: vdr-gradio-ui
+    restart: unless-stopped
+    ports:
+      - "7860:7860"
+    environment:
+      ORCHESTRATOR_URL: "http://orchestrator:8000"
+      GRADIO_UI_HOST: "0.0.0.0"
+      GRADIO_UI_PORT: "7860"
+      GRADIO_UI_TIMEOUT: "180"
+    depends_on:
+      orchestrator:
+        condition: service_healthy
 
 volumes:
   redis_data:

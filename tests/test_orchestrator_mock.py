@@ -256,6 +256,47 @@ def test_get_and_delete_session(client):
     assert gone.status_code == 404
 
 
+_FAKE_REF_AUDIO_PAYLOAD = {
+    "wav_base64": "RkFLRV9VU0VSX1dBVg==",  # "FAKE_USER_WAV"
+    "sample_rate": 24000,
+    "duration_sec": 2.0,
+}
+
+
+def test_get_session_ref_audio_returns_cached_audio(client):
+    create = client.post(
+        "/voice/sessions",
+        json={"instruct": "calm narrator"},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.get(f"/voice/sessions/{session_id}/ref_audio")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    # ref audio came from Qwen, not from OmniVoice
+    assert body["audio"]["wav_base64"] == "FAKE_QWEN_REF_1"
+    # OmniVoice was NOT called — ref_audio bypasses it.
+    assert len(client.omni.calls) == 0
+
+
+def test_get_session_ref_audio_on_upload_session(client):
+    create = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.get(f"/voice/sessions/{session_id}/ref_audio")
+    assert resp.status_code == 200, resp.text
+    # Upload sessions cache the clone_refine output as the ref audio.
+    assert resp.json()["audio"]["wav_base64"] == "FAKE_CLONE_REFINE_1"
+
+
+def test_get_session_ref_audio_unknown_session_404(client):
+    resp = client.get("/voice/sessions/sess_doesnotexist/ref_audio")
+    assert resp.status_code == 404
+
+
 def test_synthesize_on_unknown_session_returns_404(client):
     resp = client.post(
         "/voice/sessions/sess_doesnotexist/synthesize",
@@ -291,13 +332,6 @@ def test_effective_instruct_concatenation():
 # ---------------------------------------------------------------------------
 # Option E — Upload-source session flow
 # ---------------------------------------------------------------------------
-
-
-_FAKE_REF_AUDIO_PAYLOAD = {
-    "wav_base64": "RkFLRV9VU0VSX1dBVg==",  # "FAKE_USER_WAV"
-    "sample_rate": 24000,
-    "duration_sec": 2.0,
-}
 
 
 def test_upload_session_extracts_embedding_and_calls_clone_refine(client):

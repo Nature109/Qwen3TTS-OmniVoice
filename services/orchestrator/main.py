@@ -31,6 +31,7 @@ from shared.schemas import (
     QWEN_SUPPORTED_LANGUAGES,
     QwenCloneRefineRequest,
     QwenDesignRequest,
+    QwenDesignResponse,
     QwenExtractEmbeddingRequest,
     SynthesizeResponse,
     VoiceSession,
@@ -271,6 +272,34 @@ async def get_session(
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return VoiceSessionResponse(session=session)
+
+
+@app.get(
+    "/voice/sessions/{session_id}/ref_audio",
+    response_model=QwenDesignResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+async def get_session_ref_audio(
+    session_id: str,
+    state: AppState = Depends(get_state),
+) -> QwenDesignResponse:
+    """Return the cached Qwen3-TTS reference audio for a session.
+
+    Used by the Gradio UI (and any client that wants to listen to the
+    Qwen stage alone, without routing through OmniVoice). Reuses the
+    :class:`QwenDesignResponse` envelope since the payload shape is
+    identical: a single :class:`AudioPayload`.
+    """
+    session = state.store.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    ref_audio = state.store.get_ref_audio(session.ref_audio_id)
+    if ref_audio is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Session is missing its reference audio (store corruption).",
+        )
+    return QwenDesignResponse(audio=ref_audio)
 
 
 @app.post(

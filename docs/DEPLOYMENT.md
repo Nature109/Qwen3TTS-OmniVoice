@@ -164,6 +164,15 @@ pip install -r services/orchestrator/requirements.txt
 | `OMNIVOICE_DEVICE` | `cuda:0` | `device_map` target |
 | `OMNIVOICE_DTYPE` | `float16` | `bfloat16` / `float16` / `float32` |
 
+### Gradio UI service
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ORCHESTRATOR_URL` | `http://orchestrator:8000` | URL of the orchestrator service. The UI only talks to the orchestrator. |
+| `GRADIO_UI_HOST` | `0.0.0.0` | Bind address passed to `gradio.Blocks.launch(server_name=...)` |
+| `GRADIO_UI_PORT` | `7860` | Listen port |
+| `GRADIO_UI_TIMEOUT` | `180` | httpx timeout (seconds) for orchestrator calls |
+
 ### Orchestrator
 
 | Variable | Default | Meaning |
@@ -374,6 +383,42 @@ CustomVoice generalisation is insufficient for your speaker; the
 feature falls back to the Design → Refine path and the Upload flow
 should be marked experimental until finetuning can adapt the
 CustomVoice model to out-of-distribution speakers.
+
+### 6.4 Gradio UI smoke test
+
+The Gradio service is part of the default compose stack. Once
+`docker compose up` reports all containers healthy, open
+<http://localhost:7860> in a browser.
+
+Workflow:
+
+1. **Source mode** — pick **Design (zero-shot)** or
+   **Upload (reference audio)**. For upload mode, drop a 5–10 s
+   clip or record one from the browser.
+2. **Design inputs** (only visible in Design mode): type the
+   free-form voice description, optionally set a seed for
+   reproducibility.
+3. **Upload inputs** (only visible in Upload mode): attach the
+   reference audio and optionally type a base instruct.
+4. **Bridge language / sample text** — picks which of the 10
+   Qwen3-TTS languages the reference audio will be spoken in.
+5. **Output mode** — either stop at the Qwen reference audio
+   (**Qwen only**) or continue through OmniVoice for multilingual
+   synthesis (**Full pipeline**).
+6. (Full pipeline only) — enter the target text and pick the final
+   language from the dropdown. Select **Other (free input)** to
+   type any of OmniVoice's 646 language codes directly.
+7. Click **Generate**. The output audio player appears on the
+   right-hand side along with session metadata.
+
+Notes:
+
+- The Upload → Refine path also requires
+  `QWEN_TTS_CLONE_REFINE_ENABLED=1` on the `qwen_tts` service; the
+  Gradio UI itself doesn't need any extra flags.
+- The UI never loads any ML model — it's pure CPU. Environment:
+  `ORCHESTRATOR_URL` (default `http://orchestrator:8000`),
+  `GRADIO_UI_PORT` (default `7860`).
 
 ## 7. Troubleshooting
 

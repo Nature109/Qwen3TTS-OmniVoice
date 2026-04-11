@@ -55,7 +55,8 @@ voice-design-research/
 - **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト
 - **Phase 4 (完了)**: 3サービスのDockerfile + docker-compose.yml (GPU + Redis) + CPU-only override、`docker compose up` で全スタック起動可能
 - **Option E: Upload → Refine (完了)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。
-- **合計 57 tests passing** (GPU不要、CPU-only環境で実行可能)
+- **Gradio UI (完了)**: `services/gradio_ui/` にGradioベースのWebフロントエンドを追加。Design(ゼロから) / Upload(参照音声から) のソース切替、Qwen-only / Qwen→OmniVoice パイプラインの出力切替、10言語(Qwen) + 34言語プリセット + 自由入力(OmniVoice) の言語選択。`docker compose up gradio_ui` で `http://localhost:7860` にアクセス可能。
+- **合計 76 tests passing** (GPU不要、CPU-only環境で実行可能)
 
 全機能のテストは GPU なしで実行可能:
 ```bash
