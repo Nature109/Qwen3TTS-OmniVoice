@@ -44,12 +44,22 @@ from .clients import (
     OmniVoiceClient,
     QwenTTSClient,
 )
-from .session_store import InMemorySessionStore, SessionStore
+from .session_store import (
+    DEFAULT_SESSION_TTL_SECONDS,
+    InMemorySessionStore,
+    RedisSessionStore,
+    SessionStore,
+)
 
 logger = logging.getLogger(__name__)
 
 QWEN_URL = os.environ.get("QWEN_TTS_URL", "http://qwen_tts:8001")
 OMNIVOICE_URL = os.environ.get("OMNIVOICE_URL", "http://omnivoice:8002")
+SESSION_STORE = os.environ.get("SESSION_STORE", "memory").lower()
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+SESSION_TTL_SECONDS = int(
+    os.environ.get("SESSION_TTL_SECONDS", str(DEFAULT_SESSION_TTL_SECONDS))
+)
 
 
 # ---------------------------------------------------------------------------
@@ -57,11 +67,42 @@ OMNIVOICE_URL = os.environ.get("OMNIVOICE_URL", "http://omnivoice:8002")
 # ---------------------------------------------------------------------------
 
 
+def _build_session_store() -> SessionStore:
+    """Pick a session store implementation based on ``SESSION_STORE`` env.
+
+    Redis is imported lazily so unit tests and in-memory deployments
+    don't have to install it.
+    """
+    if SESSION_STORE == "redis":
+        import redis  # noqa: WPS433 — deferred dependency
+
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+        logger.info(
+            "session_store=redis url=%s ttl=%ds", REDIS_URL, SESSION_TTL_SECONDS
+        )
+        return RedisSessionStore(client, ttl_seconds=SESSION_TTL_SECONDS)
+
+    if SESSION_STORE != "memory":
+        logger.warning(
+            "Unknown SESSION_STORE=%r; falling back to in-memory", SESSION_STORE
+        )
+    logger.info("session_store=memory (state lost on restart)")
+    return InMemorySessionStore()
+
+
 class AppState:
-    def __init__(self):
-        self.qwen: QwenTTSClient = HttpQwenTTSClient(QWEN_URL)
-        self.omnivoice: OmniVoiceClient = HttpOmniVoiceClient(OMNIVOICE_URL)
-        self.store: SessionStore = InMemorySessionStore()
+    def __init__(
+        self,
+        *,
+        qwen: Optional[QwenTTSClient] = None,
+        omnivoice: Optional[OmniVoiceClient] = None,
+        store: Optional[SessionStore] = None,
+    ):
+        self.qwen: QwenTTSClient = qwen or HttpQwenTTSClient(QWEN_URL)
+        self.omnivoice: OmniVoiceClient = (
+            omnivoice or HttpOmniVoiceClient(OMNIVOICE_URL)
+        )
+        self.store: SessionStore = store if store is not None else _build_session_store()
 
 
 _state: Optional[AppState] = None
@@ -95,10 +136,13 @@ app = FastAPI(
 
 @app.get("/healthz")
 def healthz():
+    store_kind = "redis" if SESSION_STORE == "redis" else "memory"
     return {
         "status": "ok",
         "qwen_tts_url": QWEN_URL,
         "omnivoice_url": OMNIVOICE_URL,
+        "session_store": store_kind,
+        "session_ttl_seconds": SESSION_TTL_SECONDS,
     }
 
 

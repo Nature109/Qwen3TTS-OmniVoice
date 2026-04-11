@@ -5,3 +5,8 @@ fastapi>=0.110
 uvicorn[standard]>=0.27
 pydantic>=2.5
 httpx>=0.27
+
+# Optional: Redis-backed session store.
+# Only needed when SESSION_STORE=redis. The in-memory store is used
+# otherwise and requires no extra dependencies.
+redis>=5.0

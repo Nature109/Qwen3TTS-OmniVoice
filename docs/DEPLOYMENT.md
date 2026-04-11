@@ -129,8 +129,46 @@ pip install -r services/orchestrator/requirements.txt
 |---|---|---|
 | `QWEN_TTS_URL` | `http://qwen_tts:8001` | URL of the Qwen3-TTS service |
 | `OMNIVOICE_URL` | `http://omnivoice:8002` | URL of the OmniVoice service |
+| `SESSION_STORE` | `memory` | `memory` (default) or `redis` |
+| `REDIS_URL` | `redis://redis:6379/0` | Only used when `SESSION_STORE=redis` |
+| `SESSION_TTL_SECONDS` | `86400` (1 day) | TTL for session + ref-audio keys; `0` disables expiry |
 
-(Phase 3 will add `SESSION_STORE` / `REDIS_URL` / `SESSION_TTL_SECONDS`.)
+Set `SESSION_STORE=redis` in production so state survives restarts
+and can be shared across multiple orchestrator replicas behind a
+load balancer. The `redis-py` client is already declared in
+`services/orchestrator/requirements.txt`, so no extra install step
+is needed — just provide a reachable Redis instance.
+
+Example single-replica deployment with Redis:
+
+```bash
+# Run Redis somewhere reachable from the orchestrator.
+docker run -d --name redis -p 6379:6379 redis:7-alpine
+
+# Start the orchestrator against it.
+SESSION_STORE=redis \
+REDIS_URL=redis://localhost:6379/0 \
+SESSION_TTL_SECONDS=86400 \
+QWEN_TTS_URL=http://localhost:8001 \
+OMNIVOICE_URL=http://localhost:8002 \
+uvicorn services.orchestrator.main:app --host 0.0.0.0 --port 8000
+```
+
+Example multi-replica (two orchestrator instances, same Redis):
+
+```bash
+# Replica 1
+SESSION_STORE=redis REDIS_URL=redis://localhost:6379/0 \
+uvicorn services.orchestrator.main:app --port 8000
+
+# Replica 2
+SESSION_STORE=redis REDIS_URL=redis://localhost:6379/0 \
+uvicorn services.orchestrator.main:app --port 8010
+```
+
+Either replica can serve a session regardless of which one created
+it. Refinement uses optimistic locking (`WATCH`/`MULTI`/`EXEC`) so
+concurrent refines on the same session don't clobber each other.
 
 ## 5. Starting the services
 

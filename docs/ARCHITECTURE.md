@@ -212,11 +212,58 @@ python -m pytest tests/ -v
 
 Expected: `8 passed`.
 
+## Session store (Phase 3)
+
+Two implementations live behind the `SessionStore` Protocol:
+
+| Implementation | Use case | Persistence | Multi-replica |
+|---|---|---|---|
+| `InMemorySessionStore` | unit tests, single-node dev | ❌ lost on restart | ❌ |
+| `RedisSessionStore` | production, horizontal scaling | ✅ TTL-bounded | ✅ WATCH/MULTI/EXEC |
+
+The HTTP handlers see neither — they go through `SessionStore.create`
+/ `get` / `push_modifier` / `delete` identically. Selection is driven
+by env vars read by `_build_session_store()`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SESSION_STORE` | `memory` | `memory` or `redis` |
+| `REDIS_URL` | `redis://redis:6379/0` | Only used when `SESSION_STORE=redis` |
+| `SESSION_TTL_SECONDS` | `86400` (1 day) | Applied to both session and ref-audio keys; `0` disables expiry |
+
+### Redis key layout
+
+```
+voice_session:{session_id}  → JSON of VoiceSession
+voice_ref:{ref_audio_id}    → JSON of AudioPayload (base64 WAV inline)
+```
+
+Both keys share the same TTL, which is refreshed on every
+`push_modifier` call so active sessions don't age out during long
+refinement sequences.
+
+### Concurrency
+
+`push_modifier` uses optimistic locking via `WATCH`/`MULTI`/`EXEC`:
+if two orchestrator replicas try to refine the same session at the
+same time, one commits and the other retries the transaction (up
+to 10 attempts). This is the only place where multi-writer
+contention is possible — `create` is key-unique by construction
+(UUID-derived session IDs) and `synthesize` is read-only.
+
+### Horizontal scaling
+
+A Redis-backed orchestrator is stateless from its own perspective,
+so any number of replicas can serve traffic behind a round-robin
+load balancer. A session created on replica A can be refined or
+synthesized against on replica B — verified by
+`tests/test_redis_session_store.py::test_session_survives_orchestrator_replica_switch`.
+
 ## Pluggability points for later phases
 
-| Component | Phase 1 choice | Swap-out path |
+| Component | Current choice | Swap-out path |
 |---|---|---|
-| Session store | `InMemorySessionStore` | Implement `SessionStore` Protocol with Redis / Postgres |
+| Session store | `InMemory` / `Redis` | Implement `SessionStore` Protocol (Postgres, DynamoDB, etc.) |
 | Backend transport | HTTP/JSON via `httpx` | Replace `HttpQwenTTSClient` / `HttpOmniVoiceClient` with gRPC |
-| Ref audio storage | In-memory dict | Move to object storage (S3) for multi-replica orchestrators |
+| Ref audio storage | Redis value (base64 JSON) | Split into Redis metadata + S3 blob to halve memory |
 | Authentication | None | Add FastAPI middleware at the orchestrator edge |
