@@ -1,0 +1,40 @@
+voice-design-research
+Copyright 2026 voice-design-research contributors
+
+This product includes software developed at the following projects.
+All third-party components are redistributed under their original
+licenses (Apache License, Version 2.0).
+
+================================================================
+Third-Party Components
+================================================================
+
+1. Qwen3-TTS
+   - Path:    upstream/Qwen3-TTS/
+   - Source:  https://github.com/QwenLM/Qwen3-TTS
+   - Author:  Alibaba Cloud / Qwen Team
+   - License: Apache License 2.0
+   - Notice:  Copyright 2026 Alibaba Cloud
+   - See:     upstream/Qwen3-TTS/LICENSE
+   - Paper:   arXiv:2601.15621
+
+2. OmniVoice
+   - Path:    upstream/OmniVoice/
+   - Source:  https://github.com/k2-fsa/OmniVoice
+   - Author:  Han Zhu et al. (k2-fsa) / Xiaomi Corp.
+   - License: Apache License 2.0
+   - Notice:  Copyright 2026 Xiaomi Corp.
+   - See:     upstream/OmniVoice/LICENSE
+   - Paper:   arXiv:2604.00688
+   - Note:    OmniVoice internally uses Qwen3-0.6B as a base LLM,
+              also released under Apache License 2.0.
+
+================================================================
+Modifications
+================================================================
+
+The contents of upstream/Qwen3-TTS/ and upstream/OmniVoice/ are
+unmodified snapshots taken on 2026-04-11 via shallow git clone.
+Any future modifications to files within those directories will
+be marked with prominent notices in the modified files, as
+required by Section 4(b) of the Apache License 2.0.

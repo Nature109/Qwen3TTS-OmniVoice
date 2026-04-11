@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv/
+venv/
+env/
+.env
+.envrc
+
+# Model weights / cache (large files)
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+.huggingface/
+hf_cache/
+models/
+checkpoints/
+
+# Audio outputs
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.opus
+output/
+outputs/
+samples/
+!upstream/**/*.wav
+!upstream/**/examples/**
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
+logs/
+runs/
+tensorboard/
+wandb/
+
+# Local config
+config.local.*
+.secrets
