@@ -1,0 +1,151 @@
+# Full voice-design-research stack.
+#
+# Services:
+#     redis         — session/ref-audio store (Phase 3)
+#     qwen_tts      — Qwen3-TTS VoiceDesign model (GPU)
+#     omnivoice     — OmniVoice zero-shot cloning (GPU)
+#     orchestrator  — FastAPI bridge, CPU only
+#
+# Usage:
+#     cd voice-design-research
+#     docker compose -f docker/docker-compose.yml up --build
+#
+# Requirements:
+#     - docker 24+ with BuildKit
+#     - nvidia-container-toolkit for the two ML services
+#     - >=16 GB VRAM (split across 1+ GPUs)
+#
+# For CPU-only smoke testing (no GPU, both ML services in skeleton
+# mode), layer the cpu override:
+#     docker compose -f docker/docker-compose.yml \
+#                    -f docker/docker-compose.cpu.yml up --build
+#
+# See ../docs/DEPLOYMENT.md for full setup details.
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vdr-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  qwen_tts:
+    build:
+      context: ..
+      dockerfile: docker/qwen_tts.Dockerfile
+    image: vdr-qwen-tts:latest
+    container_name: vdr-qwen-tts
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      QWEN_TTS_SKELETON: "0"
+      QWEN_TTS_MODEL_PATH: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+      QWEN_TTS_DEVICE: "cuda:0"
+      QWEN_TTS_DTYPE: "bfloat16"
+      # Use sdpa by default since flash-attn is not built into the
+      # image. Switch to flash_attention_2 after rebuilding with the
+      # commented block in qwen_tts.Dockerfile.
+      QWEN_TTS_ATTN_IMPL: "sdpa"
+      HF_HOME: "/cache/huggingface"
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      # Shared HF cache so both ML services reuse downloaded weights
+      # and restarts don't re-fetch anything.
+      - hf_cache:/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python -c 'import urllib.request,sys; \
+           sys.exit(0 if urllib.request.urlopen(\"http://localhost:8001/healthz\").status==200 else 1)'"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # First load downloads + warms up the model; give it plenty of
+      # runway before counting the container as unhealthy.
+      start_period: 180s
+
+  omnivoice:
+    build:
+      context: ..
+      dockerfile: docker/omnivoice.Dockerfile
+    image: vdr-omnivoice:latest
+    container_name: vdr-omnivoice
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      OMNIVOICE_SKELETON: "0"
+      OMNIVOICE_MODEL_PATH: "k2-fsa/OmniVoice"
+      OMNIVOICE_DEVICE: "cuda:0"
+      OMNIVOICE_DTYPE: "float16"
+      HF_HOME: "/cache/huggingface"
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - hf_cache:/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python -c 'import urllib.request,sys; \
+           sys.exit(0 if urllib.request.urlopen(\"http://localhost:8002/healthz\").status==200 else 1)'"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  orchestrator:
+    build:
+      context: ..
+      dockerfile: docker/orchestrator.Dockerfile
+    image: vdr-orchestrator:latest
+    container_name: vdr-orchestrator
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      QWEN_TTS_URL: "http://qwen_tts:8001"
+      OMNIVOICE_URL: "http://omnivoice:8002"
+      SESSION_STORE: "redis"
+      REDIS_URL: "redis://redis:6379/0"
+      SESSION_TTL_SECONDS: "86400"
+    depends_on:
+      redis:
+        condition: service_healthy
+      qwen_tts:
+        condition: service_healthy
+      omnivoice:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python -c 'import urllib.request,sys; \
+           sys.exit(0 if urllib.request.urlopen(\"http://localhost:8000/healthz\").status==200 else 1)'"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  redis_data:
+  hf_cache:

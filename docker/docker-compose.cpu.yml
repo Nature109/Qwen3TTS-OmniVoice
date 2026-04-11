@@ -1,0 +1,41 @@
+# CPU-only override for the voice-design-research stack.
+#
+# Layers on top of docker-compose.yml to:
+#     - Force both ML services into skeleton mode (no model load).
+#     - Remove the NVIDIA GPU device reservation so the stack can
+#       boot on a machine with no GPU / no nvidia-container-toolkit.
+#     - Shorten healthcheck windows since there's no model warm-up.
+#
+# Useful for:
+#     - CI pipelines that only verify wiring / endpoint contracts.
+#     - Local laptops that want to poke at the orchestrator without
+#       pulling multi-GB model weights.
+#
+# Usage:
+#     docker compose -f docker/docker-compose.yml \
+#                    -f docker/docker-compose.cpu.yml \
+#                    up --build
+#
+# In skeleton mode the ML services return 503 on any inference
+# endpoint; the orchestrator's /healthz still works and can be
+# exercised via the /voice/sessions endpoints as long as every
+# session create / refine short-circuits the backend calls
+# (orchestrator unit tests do exactly that).
+
+services:
+  qwen_tts:
+    environment:
+      QWEN_TTS_SKELETON: "1"
+    # !reset drops the NVIDIA device reservation inherited from
+    # docker-compose.yml so the stack boots on hosts without GPUs.
+    # Requires Docker Compose v2.24+.
+    deploy: !reset null
+    healthcheck:
+      start_period: 15s
+
+  omnivoice:
+    environment:
+      OMNIVOICE_SKELETON: "1"
+    deploy: !reset null
+    healthcheck:
+      start_period: 15s

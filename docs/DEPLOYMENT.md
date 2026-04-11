@@ -5,6 +5,34 @@ development host and run it against real Qwen3-TTS and OmniVoice
 models on a GPU host. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the
 service layout and [`SPECS.md`](SPECS.md) for model-level details.
 
+## 0. TL;DR — Docker Compose
+
+If your host has Docker 24+ and `nvidia-container-toolkit`:
+
+```bash
+cd voice-design-research
+docker compose -f docker/docker-compose.yml up --build
+```
+
+This brings up Redis, both ML services, and the orchestrator. Once
+all four healthchecks pass:
+
+```bash
+curl http://localhost:8000/healthz
+```
+
+For a CPU-only smoke test (no GPU, both ML services skeletoned):
+
+```bash
+docker compose -f docker/docker-compose.yml \
+               -f docker/docker-compose.cpu.yml up --build
+```
+
+See [`../docker/README.md`](../docker/README.md) for the full Docker
+workflow. The rest of this document covers the manual venv setup
+which is useful when you want to iterate on a single service
+without rebuilding images.
+
 ## 1. Hardware & OS requirements
 
 | Resource | Minimum | Recommended |

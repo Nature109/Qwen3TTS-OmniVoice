@@ -1,0 +1,64 @@
+# Keep Docker build contexts small and reproducible.
+#
+# The context for all three services is the repo root
+# (voice-design-research/), so this file must cover everything that
+# isn't explicitly COPYed into an image.
+
+# VCS
+.git/
+.gitignore
+.gitattributes
+
+# Python artefacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.Python
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv*/
+venv/
+env/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Docs and non-runtime assets — the services don't need these at
+# runtime, and pulling them into every image wastes layers.
+docs/
+*.md
+!services/**/README.md
+
+# Upstream snapshots — these are only reference material for humans
+# and contribute ~10 MB per image for no runtime benefit.
+upstream/
+
+# Tests are run at build/CI time, not baked into the image.
+tests/
+
+# Docker files themselves don't need to be inside the image.
+docker/
+
+# Output artefacts
+*.wav
+*.mp3
+*.flac
+output/
+outputs/
+samples/
+
+# Local config / secrets
+.env
+.envrc
+config.local.*

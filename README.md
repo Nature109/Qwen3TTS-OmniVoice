@@ -32,8 +32,14 @@ voice-design-research/
 │   ├── qwen_tts/        Qwen3-TTS FastAPI ラッパー (transformers 4.57 環境)
 │   ├── omnivoice/       OmniVoice FastAPI ラッパー (transformers 5.3+ 環境)
 │   └── orchestrator/    セッション管理 + ブリッジロジック (ML依存なし)
-├── tests/
-│   └── test_orchestrator_mock.py   モックで全統合ロジックを検証 (8 tests)
+├── docker/
+│   ├── qwen_tts.Dockerfile           CUDA + transformers 4.57
+│   ├── omnivoice.Dockerfile          CUDA + transformers 5.3+
+│   ├── orchestrator.Dockerfile       python:3.11-slim (CPU)
+│   ├── docker-compose.yml            フル本番構成 (GPU + Redis + 3サービス)
+│   ├── docker-compose.cpu.yml        GPU無し用 skeleton override
+│   └── README.md                     Docker使用方法
+├── tests/                  40 tests 全てCPUで実行可能
 └── upstream/
     ├── Qwen3-TTS/       https://github.com/QwenLM/Qwen3-TTS (Apache 2.0)
     └── OmniVoice/       https://github.com/k2-fsa/OmniVoice (Apache 2.0)
@@ -46,11 +52,11 @@ voice-design-research/
 - **Phase 1 (完了)**: サービス骨格 + 共通スキーマ + セッション管理 + モックテスト
 - **Phase 2 — Qwen3-TTS 側 (完了)**: `RealQwen3TTSBackend` + Protocol抽象化 + FakeBackendでのHTTP/seed/言語検証
 - **Phase 2 — OmniVoice 側 (完了)**: `RealOmniVoiceBackend` + Protocol抽象化 + FakeBackendでのHTTP/ref audio/language検証
-- **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト、`SESSION_STORE` env var で `memory`/`redis` を切り替え可能
+- **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト
+- **Phase 4 (完了)**: 3サービスのDockerfile + docker-compose.yml (GPU + Redis) + CPU-only override、`docker compose up` で全スタック起動可能
 - **合計 40 tests passing** (GPU不要、CPU-only環境で実行可能)
-- **Phase 4 (未着手)**: Docker / docker-compose 化
 
-Phase 1-3 のテストは GPU なしで実行可能:
+全機能のテストは GPU なしで実行可能:
 ```bash
 cd voice-design-research
 pip install -r services/orchestrator/requirements.txt pytest pytest-asyncio
