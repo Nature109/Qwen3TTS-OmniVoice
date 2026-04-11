@@ -85,6 +85,83 @@ Key properties:
   the effective instruct. This matches the deterministic behaviour tested
   in `tests/test_orchestrator_mock.py::test_effective_instruct_concatenation`.
 
+## Data flow: upload → synthesize → refine (Option E)
+
+A parallel flow for sessions that start from a user-uploaded reference
+audio. The orchestrator never runs OmniVoice's `instruct` path for
+these sessions — refinement happens inside the Qwen3-TTS CustomVoice
+model via runtime speaker-embedding injection.
+
+```
+create_upload_session(ref_audio=user_wav, base_instruct="calm narrator")
+    │
+    ├──▶ qwen_tts.extract_speaker_embedding(ref_audio=user_wav)
+    │        │
+    │        ▼ spk_emb (192-d float32, from Base model's ECAPA-TDNN encoder)
+    │
+    ├──▶ qwen_tts.clone_refine(
+    │        text=bridge_sample_text,
+    │        language=bridge_language,     ← one of Qwen's 10 supported langs
+    │        instruct="calm narrator",     ← free-form, never rejected here
+    │        speaker_embedding=spk_emb,
+    │    )
+    │        │
+    │        ▼ styled reference audio (Qwen CustomVoice output)
+    │
+    └──▶ store.create(..., source="upload", speaker_embedding_b64=spk_emb)
+
+synthesize(session, text, language)           ← identical to design sessions
+    │
+    ├──▶ store.get_ref_audio(session.ref_audio_id)    ← cached Qwen output
+    │
+    └──▶ omnivoice.clone(..., ref_audio=<cached>, language=<any of 646>)
+
+refine(session, modifier="more husky")
+    │
+    ├── effective_instruct = "calm narrator more husky"
+    │
+    ├──▶ qwen_tts.clone_refine(
+    │        text=bridge_sample_text,
+    │        language=bridge_language,
+    │        instruct=effective_instruct,
+    │        speaker_embedding=session.speaker_embedding_b64,
+    │    )
+    │        │
+    │        ▼ new styled ref audio
+    │
+    └──▶ store.push_modifier(...)    ← replaces cached ref audio; embedding unchanged
+```
+
+Why it works: Qwen3-TTS's Base, VoiceDesign, and CustomVoice models
+share a single `codec_embedding` table (`upstream/Qwen3-TTS/qwen_tts/
+core/models/modeling_qwen3_tts.py:1441, 2095`), and the finetuning
+script (`upstream/Qwen3-TTS/finetuning/sft_12hz.py:82, 155-156`) shows
+that the Base encoder's ECAPA-TDNN output is written directly into
+that table at a custom speaker slot. `RealQwen3TTSBackend.clone_refine`
+does the same write **in memory, per request**, holds a global
+`threading.Lock()` around the mutate+generate step, and releases the
+slot afterward. A small deque-based slot pool keeps allocations stable
+across ~100 concurrent sessions (configurable).
+
+Key properties of the upload flow:
+
+- **User voice identity is carried by the stored speaker embedding**, not
+  by the cached audio. Every refine re-runs CustomVoice with the same
+  embedding + a fresh instruct, so the persona stays consistent even
+  though the audio bytes change.
+- **Free-form instruct** — CustomVoice accepts the same natural-language
+  instruct as VoiceDesign (`upstream/Qwen3-TTS/qwen_tts/inference/
+  qwen3_tts_model.py:732`), unlike OmniVoice's attribute-based
+  `/design` whitelist.
+- **646-language output is unchanged** — the orchestrator's
+  `synthesize` path is the same as design sessions; OmniVoice just
+  clones whatever styled reference audio the session is currently
+  holding.
+- **Experimental path, GPU-gated** — set
+  `QWEN_TTS_CLONE_REFINE_ENABLED=1` to load the Base + CustomVoice
+  checkpoints alongside VoiceDesign. Skeleton mode ignores the flag
+  and returns 503 on the new endpoints.
+
 ## Module layout
 
 ```

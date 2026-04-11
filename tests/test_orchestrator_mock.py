@@ -23,8 +23,12 @@ from shared.schemas import (
     AudioPayload,
     OmniCloneRequest,
     OmniResponse,
+    QwenCloneRefineRequest,
+    QwenCloneRefineResponse,
     QwenDesignRequest,
     QwenDesignResponse,
+    QwenExtractEmbeddingRequest,
+    QwenExtractEmbeddingResponse,
 )
 
 
@@ -36,7 +40,11 @@ from shared.schemas import (
 class FakeQwenClient:
     def __init__(self):
         self.calls: List[QwenDesignRequest] = []
+        self.extract_calls: List[QwenExtractEmbeddingRequest] = []
+        self.clone_refine_calls: List[QwenCloneRefineRequest] = []
         self._counter = 0
+        self._emb_counter = 0
+        self._clone_counter = 0
 
     async def design(self, req: QwenDesignRequest) -> QwenDesignResponse:
         self.calls.append(req)
@@ -45,6 +53,29 @@ class FakeQwenClient:
         return QwenDesignResponse(
             audio=AudioPayload(
                 wav_base64=f"FAKE_QWEN_REF_{self._counter}",
+                sample_rate=24000,
+                duration_sec=2.0,
+            )
+        )
+
+    async def extract_speaker_embedding(
+        self, req: QwenExtractEmbeddingRequest
+    ) -> QwenExtractEmbeddingResponse:
+        self.extract_calls.append(req)
+        self._emb_counter += 1
+        return QwenExtractEmbeddingResponse(
+            speaker_embedding_b64=f"FAKE_EMB_{self._emb_counter}",
+            dim=192,
+        )
+
+    async def clone_refine(
+        self, req: QwenCloneRefineRequest
+    ) -> QwenCloneRefineResponse:
+        self.clone_refine_calls.append(req)
+        self._clone_counter += 1
+        return QwenCloneRefineResponse(
+            audio=AudioPayload(
+                wav_base64=f"FAKE_CLONE_REFINE_{self._clone_counter}",
                 sample_rate=24000,
                 duration_sec=2.0,
             )
@@ -255,3 +286,152 @@ def test_effective_instruct_concatenation():
     assert s.effective_instruct == (
         "calm narrator more energetic slightly faster"
     )
+
+
+# ---------------------------------------------------------------------------
+# Option E — Upload-source session flow
+# ---------------------------------------------------------------------------
+
+
+_FAKE_REF_AUDIO_PAYLOAD = {
+    "wav_base64": "RkFLRV9VU0VSX1dBVg==",  # "FAKE_USER_WAV"
+    "sample_rate": 24000,
+    "duration_sec": 2.0,
+}
+
+
+def test_upload_session_extracts_embedding_and_calls_clone_refine(client):
+    resp = client.post(
+        "/voice/sessions/upload",
+        json={
+            "ref_audio": _FAKE_REF_AUDIO_PAYLOAD,
+            "base_instruct": "calm narrator",
+            "bridge_language": "English",
+            "bridge_sample_text": "Hello.",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    session = resp.json()["session"]
+
+    # Session metadata reflects the upload source + stored embedding.
+    assert session["source"] == "upload"
+    assert session["speaker_embedding_b64"] == "FAKE_EMB_1"
+    assert session["base_instruct"] == "calm narrator"
+    assert session["modifier_stack"] == []
+
+    # Qwen design path must NOT have been called.
+    assert len(client.qwen.calls) == 0
+    # Extract + clone_refine were each called once.
+    assert len(client.qwen.extract_calls) == 1
+    assert len(client.qwen.clone_refine_calls) == 1
+    cr = client.qwen.clone_refine_calls[0]
+    assert cr.text == "Hello."
+    assert cr.language == "English"
+    assert cr.instruct == "calm narrator"
+    assert cr.speaker_embedding_b64 == "FAKE_EMB_1"
+
+
+def test_upload_session_with_empty_base_instruct_passes_none(client):
+    resp = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
+    )
+    assert resp.status_code == 200
+    # Empty base_instruct → instruct=None to the clone_refine call.
+    assert client.qwen.clone_refine_calls[0].instruct is None
+
+
+def test_upload_session_rejects_unsupported_bridge_language(client):
+    resp = client.post(
+        "/voice/sessions/upload",
+        json={
+            "ref_audio": _FAKE_REF_AUDIO_PAYLOAD,
+            "base_instruct": "",
+            "bridge_language": "Swahili",
+        },
+    )
+    assert resp.status_code == 400
+    # Must short-circuit before hitting the Qwen client at all.
+    assert len(client.qwen.extract_calls) == 0
+    assert len(client.qwen.clone_refine_calls) == 0
+
+
+def test_upload_session_refine_uses_clone_refine_not_design(client):
+    create = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": "calm"},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    assert len(client.qwen.clone_refine_calls) == 1
+    assert len(client.qwen.calls) == 0
+
+    r = client.post(
+        f"/voice/sessions/{session_id}/refine",
+        json={"modifier": "more husky"},
+    )
+    assert r.status_code == 200, r.text
+    updated = r.json()["session"]
+    assert updated["modifier_stack"] == ["more husky"]
+    assert updated["source"] == "upload"
+
+    # Design path untouched; clone_refine invoked again with accumulated instruct.
+    assert len(client.qwen.calls) == 0
+    assert len(client.qwen.clone_refine_calls) == 2
+    second = client.qwen.clone_refine_calls[1]
+    assert second.instruct == "calm more husky"
+    assert second.speaker_embedding_b64 == "FAKE_EMB_1"  # reused
+
+
+def test_refine_dispatches_on_source(client):
+    # Two sessions side by side: one design, one upload.
+    design = client.post(
+        "/voice/sessions", json={"instruct": "calm narrator"}
+    ).json()
+    upload = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": "smooth"},
+    ).json()
+
+    design_id = design["session"]["session_id"]
+    upload_id = upload["session"]["session_id"]
+
+    design_calls_before = len(client.qwen.calls)
+    clone_calls_before = len(client.qwen.clone_refine_calls)
+
+    # Refine the design session → Qwen design path.
+    client.post(
+        f"/voice/sessions/{design_id}/refine",
+        json={"modifier": "more energetic"},
+    )
+    assert len(client.qwen.calls) == design_calls_before + 1
+    assert len(client.qwen.clone_refine_calls) == clone_calls_before
+
+    # Refine the upload session → clone_refine path.
+    client.post(
+        f"/voice/sessions/{upload_id}/refine",
+        json={"modifier": "more husky"},
+    )
+    assert len(client.qwen.calls) == design_calls_before + 1
+    assert len(client.qwen.clone_refine_calls) == clone_calls_before + 1
+
+
+def test_upload_session_synthesize_uses_cached_ref_audio(client):
+    create = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/synthesize",
+        json={"text": "Hola mundo", "language": "sw"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["audio"]["wav_base64"] == "FAKE_OMNI_OUT_sw"
+
+    # OmniVoice was given the ref audio produced by clone_refine, NOT the
+    # raw uploaded audio. The orchestrator abstracts that over the store.
+    assert len(client.omni.calls) == 1
+    ocall = client.omni.calls[0]
+    assert ocall.ref_audio.wav_base64 == "FAKE_CLONE_REFINE_1"

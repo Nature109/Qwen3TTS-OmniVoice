@@ -54,7 +54,8 @@ voice-design-research/
 - **Phase 2 — OmniVoice 側 (完了)**: `RealOmniVoiceBackend` + Protocol抽象化 + FakeBackendでのHTTP/ref audio/language検証
 - **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト
 - **Phase 4 (完了)**: 3サービスのDockerfile + docker-compose.yml (GPU + Redis) + CPU-only override、`docker compose up` で全スタック起動可能
-- **合計 40 tests passing** (GPU不要、CPU-only環境で実行可能)
+- **Option E: Upload → Refine (完了)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。
+- **合計 57 tests passing** (GPU不要、CPU-only環境で実行可能)
 
 全機能のテストは GPU なしで実行可能:
 ```bash

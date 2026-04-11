@@ -50,6 +50,14 @@ Both models can share a single 24 GB GPU if you load Qwen3-TTS at
 two GPUs (`cuda:0` and `cuda:1`) eliminates contention and halves
 per-request latency.
 
+**With the Upload → Refine path enabled** (`QWEN_TTS_CLONE_REFINE_ENABLED=1`),
+the Qwen3-TTS service additionally loads the Base model (for its speaker
+encoder) and the CustomVoice model (for instruct-conditioned synthesis).
+All three Qwen variants + OmniVoice exceed a single 24 GB GPU; use a
+2-GPU host with `QWEN_TTS_DEVICE=cuda:0` / `OMNIVOICE_DEVICE=cuda:1`,
+or leave `QWEN_TTS_CLONE_REFINE_ENABLED=0` to keep the lean Phase 2
+footprint.
+
 ## 2. Why three environments
 
 The orchestrator, the Qwen3-TTS service, and the OmniVoice service
@@ -141,6 +149,11 @@ pip install -r services/orchestrator/requirements.txt
 | `QWEN_TTS_DEVICE` | `cuda:0` | `device_map` target |
 | `QWEN_TTS_DTYPE` | `bfloat16` | `bfloat16` / `float16` / `float32` |
 | `QWEN_TTS_ATTN_IMPL` | `flash_attention_2` | Use `sdpa` if FlashAttention unavailable |
+| `QWEN_TTS_CLONE_REFINE_ENABLED` | `0` | `1` loads Base + CustomVoice alongside VoiceDesign so the Upload → Refine flow (Option E) works. Adds roughly 8 GB VRAM. Skeleton mode ignores the flag. |
+| `QWEN_TTS_BASE_MODEL_PATH` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | HF repo id for the Base model (speaker encoder only). Only used when clone-refine is enabled. |
+| `QWEN_TTS_CUSTOM_VOICE_MODEL_PATH` | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | HF repo id for the CustomVoice model. Only used when clone-refine is enabled. |
+| `QWEN_TTS_CLONE_REFINE_SLOT_POOL_START` | `3000` | First speaker slot used for runtime embedding injection. Must not collide with CustomVoice's preset speaker slots (1–9 + dialects). |
+| `QWEN_TTS_CLONE_REFINE_SLOT_POOL_SIZE` | `100` | Maximum number of concurrent Upload-source clone_refine calls. |
 
 ### OmniVoice service
 
@@ -299,6 +312,68 @@ curl -s -X POST "http://localhost:8000/voice/sessions/${SESSION}/synthesize" \
   | jq -r '.audio.wav_base64' \
   | base64 -d > out_es_energetic.wav
 ```
+
+### 6.3 End-to-end smoke test — Upload → Refine (Option E)
+
+Requires `QWEN_TTS_CLONE_REFINE_ENABLED=1` at service start and a
+real GPU host. Tests that the runtime speaker-embedding injection
+into the CustomVoice model actually produces intelligible speech.
+
+```bash
+# 1. Record or prepare a 5–10 s 24 kHz mono WAV of the target voice.
+#    (sox example: sox my_voice.wav -r 24000 -c 1 my_voice_24k.wav)
+SPK_B64=$(base64 -w0 my_voice_24k.wav)
+
+SESSION=$(curl -s -X POST http://localhost:8000/voice/sessions/upload \
+  -H 'content-type: application/json' \
+  -d "{
+    \"ref_audio\": {\"wav_base64\": \"$SPK_B64\", \"sample_rate\": 24000},
+    \"base_instruct\": \"\",
+    \"bridge_language\": \"English\",
+    \"bridge_sample_text\": \"Hello, this is a sample of my voice.\"
+  }" | jq -r '.session.session_id')
+echo "Upload session: $SESSION"
+
+# 2. Baseline synthesis — should sound like the uploaded speaker.
+curl -s -X POST "http://localhost:8000/voice/sessions/${SESSION}/synthesize" \
+  -H 'content-type: application/json' \
+  -d '{"text": "Hello, this is a test.", "language": "English"}' \
+  | jq -r '.audio.wav_base64' \
+  | base64 -d > out_upload_baseline.wav
+
+# 3. Apply a free-form refinement ("more husky") and re-synthesize.
+curl -s -X POST "http://localhost:8000/voice/sessions/${SESSION}/refine" \
+  -H 'content-type: application/json' \
+  -d '{"modifier": "more husky, slightly lower pitch"}' \
+  | jq '.session.modifier_stack'
+
+curl -s -X POST "http://localhost:8000/voice/sessions/${SESSION}/synthesize" \
+  -H 'content-type: application/json' \
+  -d '{"text": "Hello, this is a test.", "language": "English"}' \
+  | jq -r '.audio.wav_base64' \
+  | base64 -d > out_upload_husky.wav
+
+# 4. Cross-language — same refined voice, Swahili output.
+curl -s -X POST "http://localhost:8000/voice/sessions/${SESSION}/synthesize" \
+  -H 'content-type: application/json' \
+  -d '{"text": "Jambo, habari yako?", "language": "sw"}' \
+  | jq -r '.audio.wav_base64' \
+  | base64 -d > out_upload_husky_sw.wav
+```
+
+Evaluation checklist:
+
+- `out_upload_baseline.wav` sounds like the speaker in `my_voice_24k.wav`
+  (identity preservation).
+- `out_upload_husky.wav` audibly matches the instruct (style control).
+- `out_upload_husky_sw.wav` is recognisably the same person as the baseline,
+  in Swahili (cross-language identity preservation via OmniVoice).
+
+If identity is lost on step 2, the zero-shot ECAPA-TDNN embedding →
+CustomVoice generalisation is insufficient for your speaker; the
+feature falls back to the Design → Refine path and the Upload flow
+should be marked experimental until finetuning can adapt the
+CustomVoice model to out-of-distribution speakers.
 
 ## 7. Troubleshooting
 

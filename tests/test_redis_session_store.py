@@ -371,3 +371,74 @@ def test_session_survives_orchestrator_replica_switch(redis_client):
     loaded_a = store_a.get(session.session_id)
     assert loaded_a is not None
     assert loaded_a.modifier_stack == ["faster"]
+
+
+# ---------------------------------------------------------------------------
+# Option E: Upload source round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_upload_session_round_trips_source_and_embedding(store, redis_client):
+    """An Upload-source session written by store A is read correctly by store B.
+
+    Guards against schema regressions that would drop the new ``source``
+    or ``speaker_embedding_b64`` fields when JSON-serializing the
+    session record into Redis.
+    """
+    session = store.create(
+        base_instruct="calm narrator",
+        bridge_language="English",
+        bridge_sample_text="...",
+        ref_audio=_make_audio("upload_v1"),
+        seed=None,
+        source="upload",
+        speaker_embedding_b64="FAKE_EMB_abc",
+    )
+    assert session.source == "upload"
+    assert session.speaker_embedding_b64 == "FAKE_EMB_abc"
+
+    # Fresh replica instance reads the same Redis — must see both new fields.
+    store_b = RedisSessionStore(redis_client, ttl_seconds=3600)
+    loaded = store_b.get(session.session_id)
+    assert loaded is not None
+    assert loaded.source == "upload"
+    assert loaded.speaker_embedding_b64 == "FAKE_EMB_abc"
+    assert loaded.base_instruct == "calm narrator"
+
+
+def test_design_session_defaults_when_source_omitted(store):
+    """Sessions created without explicit source get source='design'.
+
+    Guards backward-compatibility: existing callers (and existing
+    Phase 1-3 tests) must not need to pass the new fields.
+    """
+    session = store.create(
+        base_instruct="calm",
+        bridge_language="English",
+        bridge_sample_text="...",
+        ref_audio=_make_audio("legacy"),
+        seed=None,
+    )
+    assert session.source == "design"
+    assert session.speaker_embedding_b64 is None
+
+
+def test_upload_session_push_modifier_preserves_source_and_embedding(store):
+    session = store.create(
+        base_instruct="",
+        bridge_language="English",
+        bridge_sample_text="...",
+        ref_audio=_make_audio("v0"),
+        seed=None,
+        source="upload",
+        speaker_embedding_b64="FAKE_EMB_stable",
+    )
+    updated = store.push_modifier(
+        session_id=session.session_id,
+        modifier="more husky",
+        new_ref_audio=_make_audio("v1"),
+    )
+    # push_modifier must preserve upload-specific fields via model_copy.
+    assert updated.source == "upload"
+    assert updated.speaker_embedding_b64 == "FAKE_EMB_stable"
+    assert updated.modifier_stack == ["more husky"]

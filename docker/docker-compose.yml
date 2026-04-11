@@ -55,6 +55,15 @@ services:
       # image. Switch to flash_attention_2 after rebuilding with the
       # commented block in qwen_tts.Dockerfile.
       QWEN_TTS_ATTN_IMPL: "sdpa"
+      # Option E — Upload → Refine. Leave at "0" for lean Phase 2
+      # deployments. Setting to "1" loads Base + CustomVoice alongside
+      # VoiceDesign (~8 GB extra VRAM) so the orchestrator's
+      # /voice/sessions/upload endpoint works.
+      QWEN_TTS_CLONE_REFINE_ENABLED: "0"
+      QWEN_TTS_BASE_MODEL_PATH: "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+      QWEN_TTS_CUSTOM_VOICE_MODEL_PATH: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+      QWEN_TTS_CLONE_REFINE_SLOT_POOL_START: "3000"
+      QWEN_TTS_CLONE_REFINE_SLOT_POOL_SIZE: "100"
       HF_HOME: "/cache/huggingface"
       HF_HUB_ENABLE_HF_TRANSFER: "1"
     volumes:

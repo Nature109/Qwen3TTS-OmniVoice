@@ -5,7 +5,7 @@ module so the on-the-wire contracts stay consistent.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -64,6 +64,65 @@ class QwenDesignResponse(BaseModel):
     audio: AudioPayload
 
 
+# --- Qwen3-TTS clone_refine path (Upload sessions, Option E) ------------
+
+
+class QwenExtractEmbeddingRequest(BaseModel):
+    """Ask the Qwen3-TTS service to extract a speaker embedding from ref audio.
+
+    Used when an Upload session is created: the orchestrator uploads the
+    user's reference audio, and the service returns an ECAPA-TDNN speaker
+    embedding extracted by the Base model's encoder. The embedding is
+    then stored on the session and reused on every refine.
+    """
+
+    ref_audio: AudioPayload
+
+
+class QwenExtractEmbeddingResponse(BaseModel):
+    """Opaque speaker embedding the orchestrator can pass back into
+    :class:`QwenCloneRefineRequest`. Encoded as raw float32 little-endian
+    bytes in base64 so the tensor doesn't need to be reshaped on the wire.
+    """
+
+    speaker_embedding_b64: str = Field(
+        ...,
+        description="Base64-encoded raw float32 bytes of the 1-D speaker "
+                    "embedding tensor extracted by the Qwen3-TTS Base model.",
+    )
+    dim: int = Field(..., description="Length of the embedding in floats")
+
+
+class QwenCloneRefineRequest(BaseModel):
+    """Synthesize speech from a stored speaker embedding + free-form instruct.
+
+    This is the core of Option E: the Qwen3-TTS service temporarily
+    registers the embedding as a custom speaker in the CustomVoice
+    model's ``codec_embedding`` table, calls ``generate_custom_voice``
+    with a free-form ``instruct``, and releases the slot.
+    """
+
+    text: str = Field(..., description="Bridge sample text to synthesize")
+    language: str = Field(
+        ...,
+        description="One of the 10 Qwen3-TTS supported languages",
+    )
+    instruct: Optional[str] = Field(
+        None,
+        description="Free-form natural-language style instruct. None or "
+                    "empty string produces an unstyled clone.",
+    )
+    speaker_embedding_b64: str = Field(
+        ...,
+        description="Opaque embedding previously obtained from "
+                    "/extract_speaker_embedding.",
+    )
+
+
+class QwenCloneRefineResponse(BaseModel):
+    audio: AudioPayload
+
+
 # ---------------------------------------------------------------------------
 # OmniVoice service contracts
 # ---------------------------------------------------------------------------
@@ -115,7 +174,13 @@ class OmniResponse(BaseModel):
 
 
 class VoiceSessionCreateRequest(BaseModel):
-    """Create a new voice design session bridged across both models."""
+    """Create a new Design-source voice session bridged across both models.
+
+    The initial reference audio is generated from scratch by Qwen3-TTS
+    ``VoiceDesign`` using ``instruct``. For Upload-source sessions that
+    start from a user-provided reference audio, see
+    :class:`VoiceSessionUploadRequest`.
+    """
 
     instruct: str = Field(
         ...,
@@ -131,6 +196,38 @@ class VoiceSessionCreateRequest(BaseModel):
         description="Text used to generate the reference audio",
     )
     seed: Optional[int] = None
+
+
+class VoiceSessionUploadRequest(BaseModel):
+    """Create an Upload-source voice session from a user-provided ref audio.
+
+    The orchestrator extracts a speaker embedding from ``ref_audio``,
+    stores it on the session, and uses Qwen3-TTS CustomVoice with
+    runtime-injected speaker embedding + free-form ``base_instruct`` to
+    produce the initial cached reference audio. Subsequent refines
+    reuse the same speaker embedding with an updated instruct.
+    """
+
+    ref_audio: AudioPayload = Field(
+        ...,
+        description="User-provided reference audio. Will be resampled to "
+                    "24 kHz mono before feeding the Qwen3-TTS speaker encoder.",
+    )
+    base_instruct: str = Field(
+        "",
+        description="Optional initial free-form style instruct. Empty "
+                    "string produces an unstyled clone as the baseline.",
+    )
+    bridge_language: str = Field(
+        "English",
+        description="Language used for the Qwen3-TTS clone_refine call. "
+                    "Must be one of QWEN_SUPPORTED_LANGUAGES.",
+    )
+    bridge_sample_text: str = Field(
+        "Hello, this is a sample of my voice for reference purposes.",
+        description="Text synthesized by Qwen3-TTS CustomVoice to produce "
+                    "the cached reference audio OmniVoice will clone from.",
+    )
 
 
 class VoiceSessionRefineRequest(BaseModel):
@@ -155,8 +252,21 @@ class VoiceSessionSynthesizeRequest(BaseModel):
     duration_sec: Optional[float] = None
 
 
+VoiceSessionSource = Literal["design", "upload"]
+
+
 class VoiceSession(BaseModel):
-    """Persistent session state maintained by the orchestrator."""
+    """Persistent session state maintained by the orchestrator.
+
+    Two sources are supported:
+
+    - ``source="design"`` (default): the reference audio is regenerated
+      from scratch by Qwen3-TTS VoiceDesign on every refine.
+    - ``source="upload"``: the session owns a stored speaker embedding
+      extracted once from the user's uploaded reference audio; refines
+      re-run Qwen3-TTS CustomVoice with that embedding + accumulated
+      instruct.
+    """
 
     session_id: str
     base_instruct: str
@@ -167,6 +277,17 @@ class VoiceSession(BaseModel):
     ref_audio_id: str = Field(
         ...,
         description="Opaque id for the currently stored reference audio",
+    )
+    source: VoiceSessionSource = Field(
+        "design",
+        description="Where the speaker identity came from. 'design' uses "
+                    "Qwen3-TTS VoiceDesign on every refine; 'upload' uses "
+                    "Qwen3-TTS CustomVoice with the stored speaker embedding.",
+    )
+    speaker_embedding_b64: Optional[str] = Field(
+        None,
+        description="Populated only when source='upload'. Opaque embedding "
+                    "forwarded to Qwen3-TTS /clone_refine on every refine.",
     )
     created_at: str
     updated_at: str

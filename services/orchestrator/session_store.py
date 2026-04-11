@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Protocol
 
-from shared.schemas import AudioPayload, VoiceSession
+from shared.schemas import AudioPayload, VoiceSession, VoiceSessionSource
 
 
 def _now_iso() -> str:
@@ -39,6 +39,8 @@ class SessionStore(Protocol):
         bridge_sample_text: str,
         ref_audio: AudioPayload,
         seed: Optional[int],
+        source: VoiceSessionSource = "design",
+        speaker_embedding_b64: Optional[str] = None,
     ) -> VoiceSession: ...
 
     def get(self, session_id: str) -> Optional[VoiceSession]: ...
@@ -81,6 +83,8 @@ class InMemorySessionStore:
         bridge_sample_text: str,
         ref_audio: AudioPayload,
         seed: Optional[int],
+        source: VoiceSessionSource = "design",
+        speaker_embedding_b64: Optional[str] = None,
     ) -> VoiceSession:
         now = _now_iso()
         session_id = _new_id("sess")
@@ -93,6 +97,8 @@ class InMemorySessionStore:
             bridge_sample_text=bridge_sample_text,
             seed=seed,
             ref_audio_id=ref_audio_id,
+            source=source,
+            speaker_embedding_b64=speaker_embedding_b64,
             created_at=now,
             updated_at=now,
         )
@@ -216,6 +222,8 @@ class RedisSessionStore:
         bridge_sample_text: str,
         ref_audio: AudioPayload,
         seed: Optional[int],
+        source: VoiceSessionSource = "design",
+        speaker_embedding_b64: Optional[str] = None,
     ) -> VoiceSession:
         now = _now_iso()
         session_id = _new_id("sess")
@@ -228,6 +236,8 @@ class RedisSessionStore:
             bridge_sample_text=bridge_sample_text,
             seed=seed,
             ref_audio_id=ref_audio_id,
+            source=source,
+            speaker_embedding_b64=speaker_embedding_b64,
             created_at=now,
             updated_at=now,
         )

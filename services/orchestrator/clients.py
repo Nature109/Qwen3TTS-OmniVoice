@@ -5,21 +5,32 @@ in-process test doubles without patching the orchestrator itself.
 """
 from __future__ import annotations
 
-from typing import Optional, Protocol
+from typing import Protocol
 
 import httpx
 
 from shared.schemas import (
-    AudioPayload,
     OmniCloneRequest,
     OmniResponse,
+    QwenCloneRefineRequest,
+    QwenCloneRefineResponse,
     QwenDesignRequest,
     QwenDesignResponse,
+    QwenExtractEmbeddingRequest,
+    QwenExtractEmbeddingResponse,
 )
 
 
 class QwenTTSClient(Protocol):
     async def design(self, req: QwenDesignRequest) -> QwenDesignResponse: ...
+
+    async def extract_speaker_embedding(
+        self, req: QwenExtractEmbeddingRequest
+    ) -> QwenExtractEmbeddingResponse: ...
+
+    async def clone_refine(
+        self, req: QwenCloneRefineRequest
+    ) -> QwenCloneRefineResponse: ...
 
 
 class OmniVoiceClient(Protocol):
@@ -39,6 +50,28 @@ class HttpQwenTTSClient:
             )
             resp.raise_for_status()
             return QwenDesignResponse.model_validate(resp.json())
+
+    async def extract_speaker_embedding(
+        self, req: QwenExtractEmbeddingRequest
+    ) -> QwenExtractEmbeddingResponse:
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                f"{self._base_url}/extract_speaker_embedding",
+                json=req.model_dump(),
+            )
+            resp.raise_for_status()
+            return QwenExtractEmbeddingResponse.model_validate(resp.json())
+
+    async def clone_refine(
+        self, req: QwenCloneRefineRequest
+    ) -> QwenCloneRefineResponse:
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                f"{self._base_url}/clone_refine",
+                json=req.model_dump(),
+            )
+            resp.raise_for_status()
+            return QwenCloneRefineResponse.model_validate(resp.json())
 
 
 class HttpOmniVoiceClient:

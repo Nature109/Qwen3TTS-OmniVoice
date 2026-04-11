@@ -29,13 +29,16 @@ from shared.schemas import (
     ErrorResponse,
     OmniCloneRequest,
     QWEN_SUPPORTED_LANGUAGES,
+    QwenCloneRefineRequest,
     QwenDesignRequest,
+    QwenExtractEmbeddingRequest,
     SynthesizeResponse,
     VoiceSession,
     VoiceSessionCreateRequest,
     VoiceSessionRefineRequest,
     VoiceSessionResponse,
     VoiceSessionSynthesizeRequest,
+    VoiceSessionUploadRequest,
 )
 
 from .clients import (
@@ -191,6 +194,66 @@ async def create_session(
         bridge_sample_text=req.bridge_sample_text,
         ref_audio=qwen_resp.audio,
         seed=req.seed,
+        source="design",
+    )
+    return VoiceSessionResponse(session=session)
+
+
+@app.post(
+    "/voice/sessions/upload",
+    response_model=VoiceSessionResponse,
+    responses={400: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+)
+async def create_upload_session(
+    req: VoiceSessionUploadRequest,
+    state: AppState = Depends(get_state),
+) -> VoiceSessionResponse:
+    """Create a new Upload-source voice session from a user-uploaded ref audio.
+
+    Flow (Option E):
+        1. Call Qwen3-TTS /extract_speaker_embedding with the user's audio.
+        2. Call Qwen3-TTS /clone_refine with the stored embedding + the
+           user's ``base_instruct`` (possibly empty) to produce a styled
+           reference audio that OmniVoice will clone from.
+        3. Store both the embedding and the styled reference audio on a
+           new session whose ``source`` is ``"upload"``.
+    """
+    if req.bridge_language not in QWEN_SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"bridge_language '{req.bridge_language}' not supported by "
+                f"Qwen3-TTS. Supported: {sorted(QWEN_SUPPORTED_LANGUAGES)}"
+            ),
+        )
+
+    # Step 1: extract the speaker embedding.
+    extract_resp = await state.qwen.extract_speaker_embedding(
+        QwenExtractEmbeddingRequest(ref_audio=req.ref_audio)
+    )
+
+    # Step 2: generate the initial styled reference audio. An empty
+    # base_instruct is forwarded as None so CustomVoice skips its
+    # style-control path and produces a faithful clone.
+    initial_instruct = req.base_instruct.strip() or None
+    refine_resp = await state.qwen.clone_refine(
+        QwenCloneRefineRequest(
+            text=req.bridge_sample_text,
+            language=req.bridge_language,
+            instruct=initial_instruct,
+            speaker_embedding_b64=extract_resp.speaker_embedding_b64,
+        )
+    )
+
+    # Step 3: create the session with source='upload' and the cached embedding.
+    session = state.store.create(
+        base_instruct=req.base_instruct,
+        bridge_language=req.bridge_language,
+        bridge_sample_text=req.bridge_sample_text,
+        ref_audio=refine_resp.audio,
+        seed=None,
+        source="upload",
+        speaker_embedding_b64=extract_resp.speaker_embedding_b64,
     )
     return VoiceSessionResponse(session=session)
 
@@ -222,9 +285,15 @@ async def refine_session(
 ) -> VoiceSessionResponse:
     """Apply an additive modifier prompt to an existing session.
 
-    Re-runs Qwen3-TTS with ``base_instruct`` concatenated with every
-    previously accumulated modifier plus the new one, so the effect is
-    cumulative. Seed is preserved to keep the speaker identity stable.
+    Dispatches on ``session.source``:
+
+    - ``design``: re-runs Qwen3-TTS VoiceDesign with the accumulated
+      instruct to regenerate the reference audio. Seed is preserved so
+      the speaker identity stays stable across refines.
+    - ``upload``: re-runs Qwen3-TTS CustomVoice (via clone_refine) with
+      the session's stored speaker embedding and the accumulated
+      instruct. The user's voice identity is preserved by the embedding
+      on every call.
     """
     session = state.store.get(session_id)
     if session is None:
@@ -233,18 +302,44 @@ async def refine_session(
     candidate = session.model_copy(
         update={"modifier_stack": [*session.modifier_stack, req.modifier]}
     )
-    qwen_resp = await state.qwen.design(
-        QwenDesignRequest(
-            text=session.bridge_sample_text,
-            instruct=candidate.effective_instruct,
-            language=session.bridge_language,
-            seed=session.seed,
+
+    if session.source == "upload":
+        if not session.speaker_embedding_b64:
+            # Should never happen — upload sessions always own an embedding.
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Upload session is missing its speaker embedding "
+                    "(store corruption)."
+                ),
+            )
+        # Empty effective_instruct → send None so CustomVoice does a
+        # faithful unstyled clone rather than receive a blank instruct.
+        instruct = candidate.effective_instruct.strip() or None
+        refine_resp = await state.qwen.clone_refine(
+            QwenCloneRefineRequest(
+                text=session.bridge_sample_text,
+                language=session.bridge_language,
+                instruct=instruct,
+                speaker_embedding_b64=session.speaker_embedding_b64,
+            )
         )
-    )
+        new_ref_audio = refine_resp.audio
+    else:
+        qwen_resp = await state.qwen.design(
+            QwenDesignRequest(
+                text=session.bridge_sample_text,
+                instruct=candidate.effective_instruct,
+                language=session.bridge_language,
+                seed=session.seed,
+            )
+        )
+        new_ref_audio = qwen_resp.audio
+
     updated = state.store.push_modifier(
         session_id=session_id,
         modifier=req.modifier,
-        new_ref_audio=qwen_resp.audio,
+        new_ref_audio=new_ref_audio,
     )
     return VoiceSessionResponse(session=updated)
 
