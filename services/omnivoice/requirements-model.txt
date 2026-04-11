@@ -1,0 +1,15 @@
+# Model dependencies for Phase 2 real inference.
+#
+# IMPORTANT: omnivoice depends on transformers>=5.3.0, which is
+# INCOMPATIBLE with the qwen_tts service (pinned to transformers==4.57.3).
+# Keep this service in its own virtualenv / container.
+#
+# Install order (on a GPU host):
+#
+#     pip install -r requirements.txt
+#     pip install -r requirements-model.txt
+#
+#     OMNIVOICE_SKELETON=0 \
+#     uvicorn services.omnivoice.main:app --host 0.0.0.0 --port 8002
+
+omnivoice

@@ -1,25 +1,32 @@
-"""FastAPI wrapper around OmniVoice for multilingual voice cloning.
+"""FastAPI wrapper around OmniVoice (Phase 2).
 
-This service isolates the ``transformers>=5.3.0`` dependency required by
-OmniVoice. The orchestrator calls ``/clone`` with a reference audio
-produced by the Qwen3-TTS service, plus a target language drawn from
-OmniVoice's 646-language inventory.
+This service isolates the ``transformers>=5.3.0`` dependency required
+by OmniVoice from the ``transformers==4.57.3`` pinned by Qwen3-TTS. The
+orchestrator calls ``/clone`` with a reference audio produced by the
+Qwen3-TTS service, plus a target language drawn from OmniVoice's
+646-language inventory.
 
-Run:
+Run in production (requires GPU + ``omnivoice`` installed):
+    OMNIVOICE_SKELETON=0 \
     uvicorn services.omnivoice.main:app --host 0.0.0.0 --port 8002
 
-Phase 1 note: model loading and inference are TODO placeholders so the
-skeleton can be reviewed and tested without a GPU.
+Run in skeleton mode (no model load, inference endpoints return 503):
+    uvicorn services.omnivoice.main:app --host 0.0.0.0 --port 8002
+
+For unit tests, call ``set_backend(FakeOmniVoiceBackend())`` instead of
+letting the lifespan load a real model.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Optional, Tuple
 
+import numpy as np
 from fastapi import FastAPI, HTTPException
 
 from shared.schemas import (
@@ -30,45 +37,68 @@ from shared.schemas import (
     OmniResponse,
 )
 
+from .backend import OmniVoiceBackend
+
 logger = logging.getLogger(__name__)
 
 MODEL_PATH = os.environ.get("OMNIVOICE_MODEL_PATH", "k2-fsa/OmniVoice")
 DEVICE = os.environ.get("OMNIVOICE_DEVICE", "cuda:0")
+DTYPE = os.environ.get("OMNIVOICE_DTYPE", "float16")
 
-# Populated in the lifespan; ``None`` in skeleton mode.
-_model = None
+# Module-level backend handle; populated by either ``set_backend`` (tests)
+# or the ``lifespan`` handler (production).
+_backend: Optional[OmniVoiceBackend] = None
+
+
+def set_backend(backend: Optional[OmniVoiceBackend]) -> None:
+    """Install (or clear) the backend explicitly.
+
+    Tests call this to inject a ``FakeOmniVoiceBackend``. In production
+    the lifespan handler loads ``RealOmniVoiceBackend`` instead.
+    """
+    global _backend
+    _backend = backend
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _model
-    if os.environ.get("OMNIVOICE_SKELETON", "1") == "1":
-        logger.warning(
-            "omnivoice service started in skeleton mode "
-            "(OMNIVOICE_SKELETON=1). Model is NOT loaded."
-        )
-        yield
-        return
+    """Load the real OmniVoice model unless skeleton mode is active.
 
-    # Phase 2 — real loader.
-    #
-    # import torch
-    # from omnivoice import OmniVoice
-    # _model = OmniVoice.from_pretrained(
-    #     MODEL_PATH, device_map=DEVICE, dtype=torch.float16,
-    # )
-    # logger.info("OmniVoice model loaded from %s", MODEL_PATH)
-    raise RuntimeError(
-        "Phase 2 loader not yet implemented. Set OMNIVOICE_SKELETON=1 to "
-        "run in skeleton mode."
-    )
-    yield  # pragma: no cover
-    _model = None
+    State machine mirrors the Qwen3-TTS service:
+        1. ``_backend`` already set (via ``set_backend``): leave alone.
+        2. ``OMNIVOICE_SKELETON=1`` (default): do not load anything.
+        3. Otherwise: construct ``RealOmniVoiceBackend`` from env vars.
+    """
+    global _backend
+    skeleton = os.environ.get("OMNIVOICE_SKELETON", "1") == "1"
+
+    if _backend is not None:
+        logger.info("lifespan: using pre-installed backend, skipping load")
+    elif skeleton:
+        logger.warning(
+            "lifespan: skeleton mode (OMNIVOICE_SKELETON=1); "
+            "/clone and /design return 503 until a backend is installed"
+        )
+    else:
+        from .backend import RealOmniVoiceBackend
+
+        _backend = RealOmniVoiceBackend(
+            model_path=MODEL_PATH,
+            device=DEVICE,
+            dtype_str=DTYPE,
+        )
+
+    try:
+        yield
+    finally:
+        # Keep the model loaded for the process lifetime; tests clear
+        # it explicitly via set_backend(None).
+        pass
 
 
 app = FastAPI(
     title="OmniVoice Service",
-    version="0.1.0",
+    version="0.2.0",
     description="Multilingual zero-shot voice cloning across 600+ languages.",
     lifespan=lifespan,
     responses={503: {"model": ErrorResponse}},
@@ -79,99 +109,107 @@ app = FastAPI(
 def healthz():
     return {
         "status": "ok",
-        "model_loaded": _model is not None,
+        "backend_loaded": _backend is not None,
         "model_path": MODEL_PATH,
+        "device": DEVICE,
     }
 
 
 @app.post(
     "/clone",
     response_model=OmniResponse,
-    responses={501: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    responses={503: {"model": ErrorResponse}},
 )
-def clone(req: OmniCloneRequest) -> OmniResponse:
+async def clone(req: OmniCloneRequest) -> OmniResponse:
     """Clone the voice of the reference audio and synthesize ``req.text``.
 
     This is the "output side" of the integration: ``req.ref_audio`` is
     whatever Qwen3-TTS produced from the user's free-form voice design,
-    and ``req.language`` can be any of OmniVoice's 646 languages.
+    and ``req.language`` can be any of OmniVoice's 646 languages (or
+    ``None`` for language-agnostic mode).
+
+    Note: unlike the Qwen3-TTS service, this endpoint does NOT filter
+    ``language`` against a whitelist — OmniVoice supports a very wide
+    set and validating client-side would block legitimate languages
+    we haven't enumerated.
     """
-    if _model is None:
+    backend = _backend
+    if backend is None:
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded (skeleton mode). Set OMNIVOICE_SKELETON=0 "
-                   "and install omnivoice to enable real inference.",
+            detail=(
+                "OmniVoice backend not loaded. Set OMNIVOICE_SKELETON=0 and "
+                "install 'omnivoice' to enable real inference, or call "
+                "set_backend() from tests."
+            ),
         )
 
-    # Phase 2 — real inference.
-    #
-    # import torch, torchaudio
-    # ref_tensor, ref_sr = _payload_to_tensor(req.ref_audio)
-    # prompt = _model.create_voice_clone_prompt(
-    #     ref_audio=(ref_tensor, ref_sr),
-    #     ref_text=req.ref_text,  # None is fine — Whisper handles it.
-    # )
-    # audios = _model.generate(
-    #     text=req.text,
-    #     language=req.language,
-    #     voice_clone_prompt=prompt,
-    #     speed=req.speed,
-    #     duration=req.duration_sec,
-    # )
-    # return OmniResponse(audio=_tensor_to_payload(audios[0], 24000))
-    raise HTTPException(
-        status_code=501,
-        detail="Phase 2 inference path not yet implemented.",
+    ref_wav, ref_sr = _payload_to_wav(req.ref_audio)
+
+    wav, sr = await asyncio.to_thread(
+        backend.clone,
+        req.text,
+        (ref_wav, ref_sr),
+        req.language,
+        req.ref_text,
+        req.speed,
+        req.duration_sec,
     )
+    return OmniResponse(audio=_wav_to_payload(wav, sr))
 
 
 @app.post(
     "/design",
     response_model=OmniResponse,
-    responses={501: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    responses={503: {"model": ErrorResponse}},
 )
-def design(req: OmniDesignRequest) -> OmniResponse:
+async def design(req: OmniDesignRequest) -> OmniResponse:
     """OmniVoice's built-in attribute-based voice design.
 
-    Kept for completeness / fallback. The main integration uses ``/clone``
-    with a Qwen3-TTS-generated reference for higher expressive freedom.
+    Kept for completeness / fallback. The main integration pathway
+    uses ``/clone`` with a Qwen3-TTS-generated reference for higher
+    expressive freedom.
     """
-    if _model is None:
+    backend = _backend
+    if backend is None:
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded (skeleton mode).",
+            detail=(
+                "OmniVoice backend not loaded. Set OMNIVOICE_SKELETON=0 and "
+                "install 'omnivoice' to enable real inference."
+            ),
         )
-    raise HTTPException(
-        status_code=501,
-        detail="Phase 2 inference path not yet implemented.",
+
+    wav, sr = await asyncio.to_thread(
+        backend.design,
+        req.text,
+        req.instruct,
+        req.language,
+        req.speed,
     )
+    return OmniResponse(audio=_wav_to_payload(wav, sr))
 
 
 # ---------------------------------------------------------------------------
-# Audio codec helpers (imported lazily inside functions to avoid forcing
-# torch/torchaudio on the skeleton)
+# Audio codec helpers (lazy soundfile import lets the module load cleanly
+# without ML deps during static analysis)
 # ---------------------------------------------------------------------------
 
 
-def _payload_to_tensor(payload: AudioPayload):
-    """Decode an ``AudioPayload`` into a ``(waveform, sample_rate)`` tuple."""
+def _payload_to_wav(payload: AudioPayload) -> Tuple[np.ndarray, int]:
+    """Decode an :class:`AudioPayload` into ``(waveform, sample_rate)``."""
     import soundfile as sf
-    import torch
 
     wav_bytes = base64.b64decode(payload.wav_base64)
     data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=False)
-    if data.ndim == 1:
-        tensor = torch.from_numpy(data).unsqueeze(0)
-    else:
-        tensor = torch.from_numpy(data.T)
-    return tensor, sr
+    return data, int(sr)
 
 
-def _tensor_to_payload(waveform, sr: int) -> AudioPayload:
-    """Encode a ``torch.Tensor`` waveform into an ``AudioPayload``."""
+def _wav_to_payload(wav, sr: int) -> AudioPayload:
+    """Serialise a numpy waveform into an :class:`AudioPayload`."""
     import soundfile as sf
 
-    arr = waveform.detach().cpu().numpy()
+    arr = np.asarray(wav)
     if arr.ndim == 2 and arr.shape[0] == 1:
         arr = arr[0]
     buf = io.BytesIO()

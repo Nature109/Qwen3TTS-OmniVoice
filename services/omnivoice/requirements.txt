@@ -1,16 +1,10 @@
-# Phase 1 — framework-only dependencies for the skeleton.
+# Framework dependencies for the OmniVoice FastAPI service.
+#
+# These alone are sufficient to run the service in skeleton mode
+# (OMNIVOICE_SKELETON=1, default). Real inference requires the extra
+# deps in requirements-model.txt and a CUDA GPU.
 fastapi>=0.110
 uvicorn[standard]>=0.27
 pydantic>=2.5
-
-# Phase 2 — model dependencies (install separately, requires GPU).
-#
-# OmniVoice needs transformers>=5.3.0, which is incompatible with the
-# transformers==4.57.3 pinned by Qwen3-TTS. Keep this service in its own
-# virtualenv / container.
-#
-# pip install omnivoice
-#
-# Runtime extras used by the audio codec helpers:
 numpy
 soundfile

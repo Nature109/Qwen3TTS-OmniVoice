@@ -99,8 +99,10 @@ voice-design-research/
 │   │   ├── requirements.txt        ← framework deps (CPU-safe)
 │   │   └── requirements-model.txt  ← model deps (GPU, transformers 4.57)
 │   ├── omnivoice/
-│   │   ├── main.py           ← FastAPI app; /healthz, /clone, /design
-│   │   └── requirements.txt
+│   │   ├── main.py                 ← FastAPI app; /healthz, /clone, /design
+│   │   ├── backend.py              ← Protocol + RealOmniVoiceBackend (Phase 2)
+│   │   ├── requirements.txt        ← framework deps (CPU-safe)
+│   │   └── requirements-model.txt  ← model deps (GPU, transformers 5.3+)
 │   └── orchestrator/
 │       ├── main.py           ← FastAPI app; session endpoints
 │       ├── clients.py        ← httpx-based backend clients + Protocols
@@ -124,7 +126,7 @@ implementations:
 | Service | Protocol | Real backend | Test backend |
 |---|---|---|---|
 | `qwen_tts` | `Qwen3TTSBackend` | `RealQwen3TTSBackend` (Phase 2 ✅) | `FakeQwen3TTSBackend` in tests |
-| `omnivoice` | TODO (Phase 2) | TODO | TODO |
+| `omnivoice` | `OmniVoiceBackend` | `RealOmniVoiceBackend` (Phase 2 ✅) | `FakeOmniVoiceBackend` in tests |
 
 The FastAPI handlers only depend on the Protocol, so:
 
@@ -163,18 +165,38 @@ Environment variables read by the service:
 | `QWEN_TTS_DTYPE` | `bfloat16` | One of `bfloat16`, `float16`, `float32` |
 | `QWEN_TTS_ATTN_IMPL` | `flash_attention_2` | Passed through to `from_pretrained` |
 
-### Start the OmniVoice service (still Phase 1 skeleton)
+### Start the OmniVoice service for real inference
 
 ```bash
-# In a SEPARATE environment from qwen_tts.
-pip install omnivoice
-export OMNIVOICE_SKELETON=0
-uvicorn services.omnivoice.main:app --port 8002
+cd voice-design-research/services/omnivoice
+pip install -r requirements.txt
+pip install -r requirements-model.txt
+
+OMNIVOICE_SKELETON=0 \
+OMNIVOICE_MODEL_PATH=k2-fsa/OmniVoice \
+OMNIVOICE_DEVICE=cuda:0 \
+uvicorn services.omnivoice.main:app --host 0.0.0.0 --port 8002
 ```
 
-Phase 2 for the OmniVoice side will mirror the Qwen3-TTS approach:
-an `OmniVoiceBackend` Protocol, a `RealOmniVoiceBackend` wrapping
-`omnivoice.OmniVoice`, and a `FakeOmniVoiceBackend` for tests.
+**This must run in a separate environment from the Qwen3-TTS service**
+because `omnivoice` requires `transformers>=5.3.0` while `qwen-tts`
+pins `transformers==4.57.3`.
+
+Environment variables read by the service:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OMNIVOICE_SKELETON` | `1` | Skip model loading; endpoints return 503 |
+| `OMNIVOICE_MODEL_PATH` | `k2-fsa/OmniVoice` | HF repo id or local path |
+| `OMNIVOICE_DEVICE` | `cuda:0` | Torch `device_map` target |
+| `OMNIVOICE_DTYPE` | `float16` | One of `bfloat16`, `float16`, `float32` |
+
+Unlike the Qwen3-TTS service, `/clone` does **not** apply a language
+whitelist — OmniVoice supports 646 languages and the service forwards
+whatever `language` string the orchestrator passes. The orchestrator
+itself is responsible for only restricting the `bridge_language` used
+during reference-audio generation (which must be one of Qwen3-TTS's
+10 supported languages).
 
 ## Running the tests
 

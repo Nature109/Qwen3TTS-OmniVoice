@@ -43,12 +43,13 @@ voice-design-research/
 ## ステータス
 
 - **Phase 1 (完了)**: サービス骨格 + 共通スキーマ + セッション管理 + モックテスト
-- **Phase 2 — Qwen3-TTS 側 (完了)**: `RealQwen3TTSBackend` 実装、Protocol抽象化、FakeBackendでのHTTP/seed/言語検証 (14 tests passing)
-- **Phase 2 — OmniVoice 側 (未着手)**: 同等の `RealOmniVoiceBackend` 実装予定
+- **Phase 2 — Qwen3-TTS 側 (完了)**: `RealQwen3TTSBackend` + Protocol抽象化 + FakeBackendでのHTTP/seed/言語検証
+- **Phase 2 — OmniVoice 側 (完了)**: `RealOmniVoiceBackend` + Protocol抽象化 + FakeBackendでのHTTP/ref audio/language検証
+- **合計 27 tests passing** (GPU不要、CPU-only環境で実行可能)
 - **Phase 3 (未着手)**: セッション管理の本格実装 (永続化、マルチレプリカ)
 - **Phase 4 (未着手)**: Docker / docker-compose 化
 
-Phase 1 + Phase 2 (Qwen側) のテストは GPU なしで実行可能:
+Phase 1 + Phase 2 (両側) のテストは GPU なしで実行可能:
 ```bash
 cd voice-design-research
 pip install -r services/orchestrator/requirements.txt pytest pytest-asyncio
