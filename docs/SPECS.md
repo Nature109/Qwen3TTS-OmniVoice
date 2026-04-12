@@ -417,32 +417,46 @@ fine-tuning 無しで任意のユーザー音声に対して CustomVoice を走�
 | ライセンス | Apache 2.0 — 変更と再配布 OK |
 | 変更コード | upstream 側は**無改変**、`RealQwen3TTSBackend` での runtime mutation のみ |
 | 言語カバレッジ | bridge 側は Qwen 10 言語、最終出力は OmniVoice 646 言語 |
-| 品質 | 未検証 (下記の懸念) |
-| VRAM コスト | VoiceDesign + Base + CustomVoice で追加 ~8 GB。opt-in |
+| 品質 | **検証済み (2026-04-12)** — 下記参照 |
+| VRAM コスト | VoiceDesign + Base + CustomVoice で実測 +~9 GB (計 ~16 GB)。opt-in |
 
-### 懸念と必要な実機検証
+### 実機検証結果 (2026-04-12)
 
-最大の未検証点は、**CustomVoice が 9 プリセット話者で訓練されている
-ため、任意の ECAPA-TDNN embedding に対して zero-shot 汎化するか**
-が upstream の論文/実験で明示されていないこと。finetuning script の
-存在は「新しい話者を登録するには training が必要」を示唆するが、
-それは品質のチューニングであって forward pass 自体は embedding の
-書き込みだけで走る。実際に intelligible な音声が出るかは GPU 実機で
-確かめる必要がある。
+GPU 実機 (RTX 6000 Ada, 48 GB) 上で実際の人間の録音 (6.5 s, 24 kHz)
+を OOD 話者として使い、zero-shot 汎化を検証した。
 
-検証手順は [`DEPLOYMENT.md`](DEPLOYMENT.md) § 6.3 に curl ベースで
-記載。evaluation checklist は以下の 3 つ:
+| チェック項目 | 結果 |
+|---|---|
+| Identity preservation (instruct=None) | ✅ 同一話者として認識可能 |
+| Style: cheerful / whispered / gentle | ✅ 効果が聴き取れる |
+| Style: husky | ✅ 変化が聴き取れる |
+| Style: angry (感情ラベル) | ❌ 効果なし (CustomVoice 固有) |
+| Style: angry (調音的記述) | ✅ "tense jaw, clipped consonants..." で効果あり |
+| Cross-language (ja/sw/zu/es) | ✅ 同一話者を保持 |
+| Cross-language (fr, instruct なし) | ✅ identity 保持 |
+| Cross-language (fr, instruct あり) | ❌ OmniVoice の French clone が styled reference に弱い |
+| Long-form (32 s 連続) | ✅ identity drift なし |
+| Speaker embedding 決定性 | ✅ 同一入力 → 同一 embedding |
 
-1. アップロード音声と baseline 出力が同一話者として聞こえるか
-   (identity preservation)
-2. instruct ("more husky" 等) の効果が音声に反映されるか
-   (style control)
-3. 異なる最終言語 (OmniVoice) でも同一話者が保持されるか
-   (cross-language identity)
+**結論:** CustomVoice の zero-shot 汎化は **identity preservation
+の用途では十分に動作する**。fine-tuning 無しで任意の話者音声から
+clone + 自由形式 instruct が使える。
 
-1 が不合格なら、current な codec_embedding 書き込みだけでは
-汎化が足りないことを意味する。その場合のフォールバックは `docs/
-HANDOFF.md` § "Option E の実機検証が失敗した場合" を参照。
+instruct の表現力には偏りがある:
+- **効く:** register 系 (husky, whispered), energy 系 (cheerful,
+  gentle), 調音的記述 (tense jaw, clipped consonants)
+- **効かない:** 感情ラベル (angry, aggressive), 音響形容詞 (loud,
+  sharp, fast) — ただし VoiceDesign (Design フロー) では全て効く
+
+French の identity 劣化は追加検証で原因を特定済み:
+instruct=None なら French identity は保持される (✅)。instruct
+ありの styled reference を OmniVoice で French にクローンすると
+崩壊する。Design session 経由でも同様であり、OmniVoice の French
+clone 品質が非中立的な参照音声に対して脆弱であることが原因。
+
+詳細は [`HANDOFF.md`](HANDOFF.md) § 4 / § 4a を参照。
+
+検証手順の詳細は [`HANDOFF.md`](HANDOFF.md) § 4 を参照。
 
 ### 関連ファイル
 

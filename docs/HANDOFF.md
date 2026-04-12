@@ -104,30 +104,123 @@ voice-design-research/
 | Per-user / multi-tenant isolation | ❌ | Session store is flat; any caller that knows a session_id can refine it. |
 | Batch generation | ❌ | All backends accept single-example inputs; batch support would require changes in the backends and in the HTTP envelope. |
 | Streaming output | ❌ | Qwen3-TTS supports streaming but the current wrapper materialises the full WAV before returning. |
-| GPU validation of Option E quality | ⚠️ | **Not yet run.** See § 4. |
+| GPU validation of Option E (wire-level) | ✅ | First bring-up on an RTX 6000 Ada completed 2026-04-11. All `/extract_speaker_embedding` + `/clone_refine` + orchestrator Upload-session flows return 200 with valid audio. See § 3a for the recorded numbers. |
+| GPU validation of Option E **audio quality** | ✅ | Human listen-through completed 2026-04-12 with a real OOD recording. Identity preservation ✅, most styles ✅, 4/5 cross-lang ✅. See § 4 for the full matrix. |
+
+## 3a. First GPU bring-up — recorded numbers (2026-04-11)
+
+These came from a single-GPU run on an RTX 6000 Ada (48 GB VRAM),
+driver 550.127, CUDA 12.4, `QWEN_TTS_ATTN_IMPL=sdpa`, no FlashAttention,
+services under bare venvs (not Docker). They replace several guesses
+that were carrying over from the PoC phase.
+
+| Metric | Prior estimate | Measured |
+|---|---|---|
+| Phase 2 VRAM (VoiceDesign + OmniVoice) | 12–14 GB | **~7 GB** |
+| Option E VRAM (+ Base + CustomVoice) | 20–24 GB | **~16 GB** |
+| Speaker embedding dim (ECAPA-TDNN → CustomVoice slot) | 192 or 512 | **2048** |
+| `/design` latency (warm) | 2–5 s | ~1 s (first call ~5.6 s including warmup) |
+| `/clone` latency | 3–8 s | ~1.8 s |
+| `/clone_refine` latency | 3–8 s | ~3 s |
+| N=4 parallel synthesize total time | single × N or less | **≈ single × N** (see § 8 open question) |
+
+Notes:
+
+- The speaker-embedding dim correction is the most important one —
+  any doc referring to "192 or 512" is stale. The CustomVoice slot
+  table is 2048-wide.
+- The VRAM numbers were measured without FlashAttention and without
+  sustained parallel load; expect the footprint to grow under both.
+  The point is that Option E is no longer a "2-GPU feature" — it
+  comfortably fits on a single 24 GB card with the sdpa kernel.
+- The `/clone_refine` first call is a warmup; subsequent calls are
+  closer to `/clone`.
 
 ## 4. Experimental: Option E GPU validation
 
 **Risk.** The runtime slot-injection trick writes an arbitrary
 ECAPA-TDNN embedding into `cvoice.model.talker.model.codec_embedding
 .weight[slot]`. CustomVoice was trained on 9 preset speakers, not
-on arbitrary out-of-distribution embeddings. We have strong
-architectural evidence that the forward pass *runs* (the finetuning
-script does the same mutation), but we have **no empirical
-verification** that zero-shot generalization produces intelligible,
-identity-preserving speech for arbitrary user audio.
+on arbitrary out-of-distribution embeddings.
 
-**How to verify.** `docs/DEPLOYMENT.md` § 6.3 has a curl-based smoke
-test. Evaluation checklist:
+**What the first GPU bring-up proved.** The forward pass runs end
+to end for arbitrary speaker embeddings — no `NotImplementedError:
+Speaker ... not implemented`, no `KeyError: spk_is_dialect` in the
+Chinese/auto language path, no numerical NaNs, and the returned
+audio is a well-formed 24 kHz WAV of the expected duration. The
+orchestrator Upload flow (create → synthesize → refine → cross-
+language synth in ja/sw/zu) also returns 200 for every step. So
+the mechanism is wired correctly and does not fail-open into
+silence or noise.
 
-1. `out_upload_baseline.wav` sounds like the uploaded speaker
-   (identity preservation).
-2. `out_upload_husky.wav` audibly matches the instruct
-   (style control).
-3. `out_upload_husky_sw.wav` (Swahili via OmniVoice clone) is
-   recognizably the same person (cross-language identity).
+**Human listen-through (2026-04-12).** A real out-of-distribution
+human recording (6.5 s, 24 kHz mono) was used as the reference
+audio for Option E. Results:
 
-**If it fails.** Fall-back options, in order of invasiveness:
+| Category | Verdict | Detail |
+|---|---|---|
+| **D-1 Identity preservation** | ✅ | Clone output is recognisably the same person as the original recording. **Option E is viable.** |
+| D-2 Style: cheerful | ✅ | Brighter tone, same speaker. |
+| D-2 Style: whispered | ✅ | Clearly softer / quieter. |
+| D-2 Style: gentle | ✅ | Reassuring quality audible. |
+| D-2 Style: angry | ⚠️ | Emotion labels and acoustic adjectives are ignored by CustomVoice. Only **articulatory descriptions** ("tense jaw, clipped consonants, high energy, forceful projection") were effective. VoiceDesign handles all angry variants fine — this is a CustomVoice-specific limitation. See § 4a. |
+| D-2 Style: husky | ✅ | Audible change toward huskiness. |
+| D-3 OmniVoice clone (base) | ✅ | Identity preserved through OmniVoice re-clone. |
+| D-3 OmniVoice clone (husky refine) | ✅ | Style + identity both survive the second model hop. |
+| D-4 Cross-lang: ja, sw, zu, es | ✅ | Same speaker identity in four non-English languages. |
+| D-4 Cross-lang: fr | ❌ | Identity degraded in French. Follow-up: French with `instruct=None` preserves identity (✅); the failure is in OmniVoice's French clone when the reference has non-neutral prosody. See § 4. |
+| D-5 Long-form (32 s) | ✅ | No identity drift across the passage. |
+
+**Conclusion.** Identity preservation and most style instructs
+work well enough for production use. The two failure modes are:
+
+1. **CustomVoice's instruct channel ignores emotion labels.**
+   "angry", "shouting", "aggressive", and acoustic adjectives like
+   "loud, sharp articulation, fast pace" all had no effect. The one
+   variant that *did* work was a **physical articulatory description**:
+   "tense jaw, clipped consonants, high energy, forceful projection".
+   Meanwhile, VoiceDesign handles all angry variants correctly — so
+   this is a CustomVoice-specific limitation, not a Qwen3-TTS-wide
+   one.  **Workaround:** for Upload sessions, guide users toward
+   articulatory descriptions. For Design sessions, no constraint.
+
+2. **OmniVoice's French clone is fragile with styled references.**
+   Follow-up experiments showed: French with `instruct=None`
+   preserves identity fine (C-1 ✅). But French with *any* instruct
+   (husky ❌, cheerful ❌) collapses identity. A Design-session
+   French clone also failed, suggesting OmniVoice's French cloning
+   itself is weak when the reference audio has non-neutral prosody.
+   **Workaround:** for French output, skip the instruct refinement
+   step (synthesize from the un-refined baseline reference) or
+   accept degraded identity.
+
+These are non-blocking for an initial release — the core value
+proposition (free-form voice design → multilingual synthesis with
+identity preservation) is validated for the majority of styles and
+languages. Both issues have documented workarounds.
+
+## 4a. Instruct expressivity guide
+
+Follow-up testing (2026-04-12) mapped which instruct styles work
+in each model path. This is useful for Gradio UI help text and for
+prompt-engineering guidance.
+
+| Instruct type | Upload / Option E (CustomVoice) | Design (VoiceDesign) |
+|---|---|---|
+| Register: husky, whispered | ✅ | ✅ |
+| Energy: cheerful, gentle | ✅ | ✅ |
+| Emotion label: angry, aggressive | ❌ (ignored) | ✅ |
+| Acoustic adjective: loud, sharp, fast | ❌ (ignored) | ✅ |
+| Articulatory: tense jaw, clipped consonants | ✅ | ✅ |
+
+**Rule of thumb for Upload sessions:** describe *how the mouth
+moves and what the body does*, not *how the voice sounds* or
+*what emotion is being expressed*. CustomVoice's instruct decoder
+appears to have been trained on a narrower style vocabulary than
+VoiceDesign's.
+
+**Fallback options** (retained for reference, now less likely to
+be needed):
 
 - **F0: ship Design → Refine only.** Keep Option E code-gated behind
   `QWEN_TTS_CLONE_REFINE_ENABLED=0` and document it as experimental.
@@ -266,12 +359,20 @@ requires a deliberate refactor, not a drive-by edit.
 
 ## 8. Open questions / where fresh eyes would help
 
-- **Empirical Option E quality.** The single biggest unknown. A GPU
-  host with 24+ GB VRAM + a few reference audio recordings is all
-  that's needed to resolve it.
+- **Empirical Option E quality.** The single biggest unknown. Wire-
+  level already passes on a single-GPU host (§ 3a); what remains is
+  a human listen-through with a real out-of-distribution recording
+  to confirm identity preservation, style control, and cross-language
+  identity. Resolvable in an hour if someone records 10 s of audio.
 - **Concurrency under real load.** The `_SlotPool` + lock design
   serializes all clone_refine calls. Is that OK for a 10-req/s
-  workload? A benchmark on a 2-GPU host would tell us.
+  workload? A benchmark on a 2-GPU host would tell us. First data
+  point from 2026-04-11 on a single GPU: **N=4 parallel synthesize
+  calls ran in ≈ N × single-call time**, i.e. no observable parallelism.
+  Likely causes: single-worker uvicorn (`--workers 1` default), or
+  the OmniVoice `_cvoice_lock` holding across the full `generate`.
+  Worth distinguishing before concluding anything about the slot
+  pool design — it may never have been the bottleneck.
 - **OmniVoice language coverage past the 34 UI presets.** The
   Gradio dropdown exposes 34 of 646. The "Other (free input)" path
   lets power users type any of the rest, but there's no autocomplete

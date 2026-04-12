@@ -67,10 +67,21 @@ per-request latency.
 **With the Upload → Refine path enabled** (`QWEN_TTS_CLONE_REFINE_ENABLED=1`),
 the Qwen3-TTS service additionally loads the Base model (for its speaker
 encoder) and the CustomVoice model (for instruct-conditioned synthesis).
-All three Qwen variants + OmniVoice exceed a single 24 GB GPU; use a
-2-GPU host with `QWEN_TTS_DEVICE=cuda:0` / `OMNIVOICE_DEVICE=cuda:1`,
-or leave `QWEN_TTS_CLONE_REFINE_ENABLED=0` to keep the lean Phase 2
-footprint.
+
+**Measured VRAM** from the first real bring-up on an RTX 6000 Ada
+(bfloat16 / float16, `QWEN_TTS_ATTN_IMPL=sdpa`, no FlashAttention):
+
+| Config | VRAM after all models warm | Notes |
+|---|---|---|
+| Phase 2 only (VoiceDesign + OmniVoice) | **~7 GB** | Initial SPECS estimate was 12–14 GB |
+| Option E enabled (+ Base + CustomVoice) | **~16 GB** | +~9 GB for the two extra checkpoints |
+
+Both configurations fit comfortably on a single 24 GB GPU; the earlier
+"needs 2 GPUs for Option E" guidance was pessimistic. Expect the
+footprint to grow if you enable FlashAttention (it pre-allocates
+workspace) or crank up batch / concurrency. For production with
+sustained parallel load, splitting onto two GPUs (`cuda:0` and
+`cuda:1`) still halves per-request latency by removing contention.
 
 ## 2. Why three environments
 
@@ -477,6 +488,100 @@ just in the shell that built the venv.
 lsof -i :8001  # find whoever is holding the port
 kill -9 <pid>
 ```
+
+Some managed GPU hosts (e.g. RunPod) run an nginx reverse proxy on
+`8000–8002` out of the box and silently return unrelated content on
+those ports. If `/healthz` for one service returns JSON that looks
+like another service, the proxy is shadowing you. Pick alternate
+ports (e.g. `8100/8101/8102`) and set `QWEN_TTS_URL` / `OMNIVOICE_URL`
+on the orchestrator accordingly.
+
+### 7.7 `sox: not found` (qwen_tts service)
+
+`qwen-tts` shells out to `sox` during backend init; the process
+prints a banner and the `RealQwen3TTSBackend` constructor fails if
+the binary is missing. Install it at the OS level:
+
+```bash
+apt-get install -y sox libsox-fmt-all
+```
+
+The Docker images bundle this already; only affects manual venv
+installs on minimal base images.
+
+### 7.8 `OSError: Can't load feature extractor for '.../speech_tokenizer'`
+
+Do **not** set both `HF_HOME` and `TRANSFORMERS_CACHE` to the same
+directory. `transformers` writes to `$TRANSFORMERS_CACHE/models--*`
+while `huggingface_hub.snapshot_download` writes to
+`$HF_HOME/hub/models--*`, and qwen-tts internally triggers a
+secondary `snapshot_download(allow_patterns="speech_tokenizer/*")`
+after the main `from_pretrained`. The two caches land in different
+directories, so the second load looks in the wrong place and reports
+a missing `preprocessor_config.json`.
+
+**Fix:** set only `HF_HOME=/some/big/disk` and leave
+`TRANSFORMERS_CACHE` unset. Both libraries will converge on
+`$HF_HOME/hub/`.
+
+### 7.9 `RuntimeError: cuDNN error: CUDNN_STATUS_NOT_INITIALIZED` (omnivoice)
+
+Symptom: OmniVoice `/clone` returns HTTP 500 and the service log
+shows the traceback bottoming out in
+`torchaudio.functional.resample` → `torch.nn.functional.conv1d` →
+`CUDNN_STATUS_NOT_INITIALIZED`. The PyTorch runtime test reproduces
+it with a 1-line `conv1d` on a CUDA tensor.
+
+Happens when the torch wheel installed in `.venv-omni` ships a
+cuDNN 9.x bundle that cannot initialise against the system CUDA
+driver (typically a mismatch between the wheel's linked cuDNN and
+the driver version, or interference from system torch libraries
+under `--system-site-packages`). Upgrading torch doesn't always
+help — the resample code path is the only place OmniVoice hits
+cuDNN, so disabling cuDNN globally is a zero-impact workaround.
+
+**Fix:** launch the OmniVoice service via a tiny wrapper that
+disables cuDNN before `uvicorn.run`:
+
+```python
+# start_omni.py
+import torch
+torch.backends.cudnn.enabled = False
+import uvicorn
+uvicorn.run("services.omnivoice.main:app", host="0.0.0.0", port=8002)
+```
+
+```bash
+python start_omni.py    # instead of `uvicorn services.omnivoice.main:app`
+```
+
+`torch.backends.cudnn.enabled = False` must run *before* anything
+else touches a CUDA tensor, which is why a wrapper beats setting it
+from inside `services.omnivoice.main` (the `transformers` /
+`omnivoice` imports happen at module load, before FastAPI lifespan).
+
+### 7.10 `ModuleNotFoundError: No module named 'torch.nn.attention.flex_attention'` (omnivoice)
+
+OmniVoice imports `torch.nn.attention.flex_attention`, which only
+exists in **PyTorch 2.5 or newer**. If the host system has an older
+torch (e.g. 2.4.x) and `.venv-omni` was created with
+`--system-site-packages`, the venv inherits the old torch and
+fails to import `omnivoice`.
+
+**Fix:** explicitly pin a matching torch/torchvision/torchaudio
+triple in the venv, picking the `cu12x` index that matches your
+driver's CUDA runtime:
+
+```bash
+source .venv-omni/bin/activate
+pip install 'torch==2.6.0+cu124' 'torchvision==0.21.0+cu124' \
+            'torchaudio==2.6.0+cu124' \
+            --index-url https://download.pytorch.org/whl/cu124
+```
+
+Mismatched versions will surface as a *different* error at import
+time: `RuntimeError: operator torchvision::nms does not exist`
+(torchvision was linked against the wrong torch ABI).
 
 ## 8. Reference: file layout
 
