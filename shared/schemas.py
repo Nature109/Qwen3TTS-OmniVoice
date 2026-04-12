@@ -5,6 +5,7 @@ module so the on-the-wire contracts stay consistent.
 """
 from __future__ import annotations
 
+from enum import Enum
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -93,6 +94,25 @@ class QwenExtractEmbeddingResponse(BaseModel):
     dim: int = Field(..., description="Length of the embedding in floats")
 
 
+class QwenDesignEmbeddingRequest(BaseModel):
+    """Generate styled speech via VoiceDesign and extract its speaker embedding.
+
+    Used by the orchestrator to obtain a "styled embedding" that can be
+    blended with a user's real embedding for stronger style control in
+    Upload sessions. Combines /design + /extract_speaker_embedding in a
+    single round-trip.
+    """
+
+    text: str = Field(..., description="Sample text for VoiceDesign to speak")
+    instruct: str = Field(..., description="Free-form style instruct")
+    language: str = Field(..., description="One of the 10 Qwen3-TTS languages")
+
+
+class QwenDesignEmbeddingResponse(BaseModel):
+    speaker_embedding_b64: str
+    dim: int
+
+
 class QwenCloneRefineRequest(BaseModel):
     """Synthesize speech from a stored speaker embedding + free-form instruct.
 
@@ -116,6 +136,12 @@ class QwenCloneRefineRequest(BaseModel):
         ...,
         description="Opaque embedding previously obtained from "
                     "/extract_speaker_embedding.",
+    )
+    seed: Optional[int] = Field(
+        None,
+        description="RNG seed for reproducible generation. When set, "
+                    "torch.manual_seed(seed) is called before inference. "
+                    "Same seed + same inputs → same output.",
     )
 
 
@@ -145,6 +171,12 @@ class OmniCloneRequest(BaseModel):
     )
     speed: Optional[float] = None
     duration_sec: Optional[float] = None
+    guidance_scale: Optional[float] = Field(
+        None,
+        description="Classifier-free guidance scale for OmniVoice clone. "
+                    "Higher values increase fidelity to the reference voice. "
+                    "Default (None) uses the model default of 2.0.",
+    )
 
 
 class OmniDesignRequest(BaseModel):
@@ -228,6 +260,11 @@ class VoiceSessionUploadRequest(BaseModel):
         description="Text synthesized by Qwen3-TTS CustomVoice to produce "
                     "the cached reference audio OmniVoice will clone from.",
     )
+    seed: Optional[int] = Field(
+        None,
+        description="RNG seed for reproducible generation. If None, "
+                    "a random seed is auto-generated and stored on the session.",
+    )
 
 
 class VoiceSessionRefineRequest(BaseModel):
@@ -236,6 +273,15 @@ class VoiceSessionRefineRequest(BaseModel):
     modifier: str = Field(
         ...,
         description="Natural-language modifier, e.g. 'make it more energetic'",
+    )
+    style_strength: Optional[float] = Field(
+        None,
+        description="How strongly to apply the style modifier for Upload sessions. "
+                    "Maps to rewrite intensity: 0.0-0.4 = weak (subtle articulatory "
+                    "hints), 0.4-0.7 = medium (clear articulatory description), "
+                    "0.7-1.0 = strong (emphatic articulatory + prosodic description). "
+                    "Default (None) uses 'medium'. "
+                    "Only applies to Upload-source sessions; ignored for Design sessions.",
     )
 
 
@@ -250,9 +296,46 @@ class VoiceSessionSynthesizeRequest(BaseModel):
     )
     speed: Optional[float] = None
     duration_sec: Optional[float] = None
+    guidance_scale: Optional[float] = Field(
+        None,
+        description="Clone fidelity: classifier-free guidance scale for "
+                    "OmniVoice. Higher = more faithful to the reference voice. "
+                    "Default (None) uses the model default of 2.0.",
+    )
 
 
 VoiceSessionSource = Literal["design", "upload"]
+
+
+class RewriteStrength(str, Enum):
+    """How aggressively the prompt compiler rewrites emotion labels."""
+
+    weak = "weak"
+    medium = "medium"
+    strong = "strong"
+
+
+class PromptCompilerState(BaseModel):
+    """Derived cache: the compiled instruct for Upload sessions.
+
+    This is NOT the source of truth — ``base_instruct`` and
+    ``modifier_stack`` (raw) are. The compiler regenerates this from
+    the raw history whenever a refine is applied. Persisted for
+    efficiency so unchanged sessions don't need recompilation.
+    """
+
+    compiler_version: str = Field(
+        ..., description="Semver of the compiler that produced this"
+    )
+    compiled_instruct: str = Field(
+        ..., description="The rewritten articulatory-description instruct"
+    )
+    inferred_strength: RewriteStrength = RewriteStrength.medium
+    based_on_modifier_count: int = Field(
+        ..., description="len(modifier_stack) when this was compiled"
+    )
+    source_mode: Literal["rule", "llm", "passthrough"] = "rule"
+    notes: list[str] = Field(default_factory=list)
 
 
 class VoiceSession(BaseModel):
@@ -288,6 +371,12 @@ class VoiceSession(BaseModel):
         None,
         description="Populated only when source='upload'. Opaque embedding "
                     "forwarded to Qwen3-TTS /clone_refine on every refine.",
+    )
+    prompt_compiler_state: Optional[PromptCompilerState] = Field(
+        None,
+        description="Derived cache: compiled instruct for Upload sessions. "
+                    "Regenerated from raw history on every refine. None for "
+                    "Design sessions (which use raw instruct directly).",
     )
     created_at: str
     updated_at: str

@@ -30,6 +30,7 @@ from shared.schemas import (
     OmniCloneRequest,
     QWEN_SUPPORTED_LANGUAGES,
     QwenCloneRefineRequest,
+    QwenDesignEmbeddingRequest,
     QwenDesignRequest,
     QwenDesignResponse,
     QwenExtractEmbeddingRequest,
@@ -48,6 +49,7 @@ from .clients import (
     OmniVoiceClient,
     QwenTTSClient,
 )
+from .prompt_compiler import compile_instruct
 from .session_store import (
     DEFAULT_SESSION_TTL_SECONDS,
     InMemorySessionStore,
@@ -56,6 +58,43 @@ from .session_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _blend_embeddings_b64(
+    user_b64: str,
+    styled_b64: str,
+    neutral_b64: str,
+    strength: float,
+) -> str:
+    """Apply a style delta to a user embedding.
+
+    Computes: ``user + strength * (styled - neutral)``
+
+    Instead of interpolating between two identities (which creates a
+    third, unrelated identity), this extracts the *direction* of the
+    style change in embedding space and applies it as a perturbation
+    to the user's own embedding. This preserves identity far better
+    because the user embedding stays as the anchor point.
+
+    strength=0 → pure user (no style), strength=1 → full style delta.
+    Values >1 are allowed for exaggeration.
+    """
+    import base64
+
+    import numpy as np
+
+    user = np.frombuffer(base64.b64decode(user_b64), dtype=np.float32).copy()
+    styled = np.frombuffer(base64.b64decode(styled_b64), dtype=np.float32).copy()
+    neutral = np.frombuffer(base64.b64decode(neutral_b64), dtype=np.float32).copy()
+    if user.shape != styled.shape or user.shape != neutral.shape:
+        raise ValueError(
+            f"Embedding dimension mismatch: user={user.shape}, "
+            f"styled={styled.shape}, neutral={neutral.shape}"
+        )
+    strength = max(0.0, strength)
+    style_delta = styled - neutral
+    blended = user + strength * style_delta
+    return base64.b64encode(blended.astype(np.float32).tobytes()).decode("ascii")
 
 QWEN_URL = os.environ.get("QWEN_TTS_URL", "http://qwen_tts:8001")
 OMNIVOICE_URL = os.environ.get("OMNIVOICE_URL", "http://omnivoice:8002")
@@ -236,6 +275,9 @@ async def create_upload_session(
     # Step 2: generate the initial styled reference audio. An empty
     # base_instruct is forwarded as None so CustomVoice skips its
     # style-control path and produces a faithful clone.
+    import random
+
+    upload_seed = req.seed if req.seed is not None else random.randint(0, 2**31 - 1)
     initial_instruct = req.base_instruct.strip() or None
     refine_resp = await state.qwen.clone_refine(
         QwenCloneRefineRequest(
@@ -243,6 +285,7 @@ async def create_upload_session(
             language=req.bridge_language,
             instruct=initial_instruct,
             speaker_embedding_b64=extract_resp.speaker_embedding_b64,
+            seed=upload_seed,
         )
     )
 
@@ -252,7 +295,7 @@ async def create_upload_session(
         bridge_language=req.bridge_language,
         bridge_sample_text=req.bridge_sample_text,
         ref_audio=refine_resp.audio,
-        seed=None,
+        seed=upload_seed,
         source="upload",
         speaker_embedding_b64=extract_resp.speaker_embedding_b64,
     )
@@ -334,7 +377,6 @@ async def refine_session(
 
     if session.source == "upload":
         if not session.speaker_embedding_b64:
-            # Should never happen — upload sessions always own an embedding.
             raise HTTPException(
                 status_code=500,
                 detail=(
@@ -342,15 +384,23 @@ async def refine_session(
                     "(store corruption)."
                 ),
             )
-        # Empty effective_instruct → send None so CustomVoice does a
-        # faithful unstyled clone rather than receive a blank instruct.
+
+        # TODO(style-compiler): re-enable once the style_plan → canonical
+        # render compiler is ready. The broad regex compiler was disabled
+        # because it caused multi-match instruct bloat and broke existing
+        # working instructs (see HANDOFF § 4b).
+        #
+        # For now, Upload sessions use raw instruct directly — same as
+        # before the compiler was introduced.
         instruct = candidate.effective_instruct.strip() or None
+
         refine_resp = await state.qwen.clone_refine(
             QwenCloneRefineRequest(
                 text=session.bridge_sample_text,
                 language=session.bridge_language,
                 instruct=instruct,
                 speaker_embedding_b64=session.speaker_embedding_b64,
+                seed=session.seed,
             )
         )
         new_ref_audio = refine_resp.audio
@@ -404,6 +454,7 @@ async def synthesize(
             ref_text=session.bridge_sample_text,
             speed=req.speed,
             duration_sec=req.duration_sec,
+            guidance_scale=req.guidance_scale,
         )
     )
     return SynthesizeResponse(

@@ -432,6 +432,7 @@ GPU 実機 (RTX 6000 Ada, 48 GB) 上で実際の人間の録音 (6.5 s, 24 kHz)
 | Style: husky | ✅ 変化が聴き取れる |
 | Style: angry (感情ラベル) | ❌ 効果なし (CustomVoice 固有) |
 | Style: angry (調音的記述) | ✅ "tense jaw, clipped consonants..." で効果あり |
+| Style: angry (embedding 空間操作) | ❌ 線形補間・style-delta とも identity が崩壊 (§ 4b) |
 | Cross-language (ja/sw/zu/es) | ✅ 同一話者を保持 |
 | Cross-language (fr, instruct なし) | ✅ identity 保持 |
 | Cross-language (fr, instruct あり) | ❌ OmniVoice の French clone が styled reference に弱い |

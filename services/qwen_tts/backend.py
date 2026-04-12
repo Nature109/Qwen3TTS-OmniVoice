@@ -67,6 +67,8 @@ class Qwen3TTSBackend(Protocol):
         language: str,
         instruct: Optional[str],
         speaker_embedding: np.ndarray,
+        seed: Optional[int] = None,
+        **kwargs,
     ) -> Tuple[np.ndarray, int]:
         """Synthesize speech from a speaker embedding + free-form instruct.
 
@@ -74,6 +76,9 @@ class Qwen3TTSBackend(Protocol):
         model's speaker slot table; the call then runs
         ``generate_custom_voice`` with that slot + ``instruct``.
         Concurrent calls are serialized by a lock inside the backend.
+
+        Optional kwargs forwarded to generate_custom_voice:
+        ``do_sample``, ``temperature``, ``top_k``, ``top_p``.
         """
         ...
 
@@ -242,6 +247,30 @@ class RealQwen3TTSBackend:
         return wavs[0], sr
 
     # ------------------------------------------------------------------
+    # Design + extract embedding (for style blending)
+    # ------------------------------------------------------------------
+
+    def design_and_extract_embedding(
+        self,
+        text: str,
+        language: str,
+        instruct: str,
+    ) -> np.ndarray:
+        """Generate styled speech via VoiceDesign and extract its embedding.
+
+        Combines generate_voice_design + extract_speaker_embedding in one
+        call. Used by the orchestrator to obtain a "styled embedding" for
+        blending with a user's real embedding.
+        """
+        if self._base_model is None:
+            raise RuntimeError(
+                "design_and_extract_embedding requires the Base model. "
+                "Set QWEN_TTS_CLONE_REFINE_ENABLED=1."
+            )
+        wav, sr = self.generate_voice_design(text, language, instruct)
+        return self.extract_speaker_embedding(wav, sr)
+
+    # ------------------------------------------------------------------
     # Speaker embedding extraction (Option E)
     # ------------------------------------------------------------------
 
@@ -284,6 +313,8 @@ class RealQwen3TTSBackend:
         language: str,
         instruct: Optional[str],
         speaker_embedding: np.ndarray,
+        seed: Optional[int] = None,
+        **kwargs,
     ) -> Tuple[np.ndarray, int]:
         if self._cvoice_model is None or self._slot_pool is None:
             raise RuntimeError(
@@ -337,12 +368,28 @@ class RealQwen3TTSBackend:
                     )
 
                 try:
+                    if seed is not None:
+                        torch.manual_seed(seed)
+                        if torch.cuda.is_available():
+                            torch.cuda.manual_seed_all(seed)
+
                     with torch.no_grad():
+                        gen_kwargs = {}
+                        if kwargs.get("do_sample") is not None:
+                            gen_kwargs["do_sample"] = kwargs["do_sample"]
+                        if kwargs.get("temperature") is not None:
+                            gen_kwargs["temperature"] = kwargs["temperature"]
+                        if kwargs.get("top_k") is not None:
+                            gen_kwargs["top_k"] = kwargs["top_k"]
+                        if kwargs.get("top_p") is not None:
+                            gen_kwargs["top_p"] = kwargs["top_p"]
+
                         wavs, sr = cvoice.generate_custom_voice(
                             text=text,
                             language=language,
                             speaker=name,
                             instruct=instruct if instruct else None,
+                            **gen_kwargs,
                         )
                 finally:
                     # Drop the speaker name mapping; the weight row at

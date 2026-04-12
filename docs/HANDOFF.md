@@ -159,20 +159,29 @@ audio for Option E. Results:
 
 | Category | Verdict | Detail |
 |---|---|---|
-| **D-1 Identity preservation** | ✅ | Clone output is recognisably the same person as the original recording. **Option E is viable.** |
-| D-2 Style: cheerful | ✅ | Brighter tone, same speaker. |
-| D-2 Style: whispered | ✅ | Clearly softer / quieter. |
-| D-2 Style: gentle | ✅ | Reassuring quality audible. |
-| D-2 Style: angry | ⚠️ | Emotion labels and acoustic adjectives are ignored by CustomVoice. Only **articulatory descriptions** ("tense jaw, clipped consonants, high energy, forceful projection") were effective. VoiceDesign handles all angry variants fine — this is a CustomVoice-specific limitation. See § 4a. |
-| D-2 Style: husky | ✅ | Audible change toward huskiness. |
+| **D-1 Identity preservation** | ✅ | Clone output with `instruct=None` is recognisably the same person. Stable across seeds. **Option E baseline is viable.** |
+| D-2 Style: cheerful | ⚠️ | Single-seed: observed ✅. Cross-seed: **unstable**. See § 4d. |
+| D-2 Style: whispered | ⚠️ | Single-seed: observed ✅. Cross-seed: **unstable**. |
+| D-2 Style: gentle | ⚠️ | Single-seed: observed ✅. Cross-seed: **unstable**. |
+| D-2 Style: angry | ❌ | Unstable across seeds. Articulatory descriptions no more stable than raw labels under controlled evaluation. |
+| D-2 Style: husky | ⚠️ | Single-seed: observed ✅. Cross-seed: **unstable**. |
 | D-3 OmniVoice clone (base) | ✅ | Identity preserved through OmniVoice re-clone. |
-| D-3 OmniVoice clone (husky refine) | ✅ | Style + identity both survive the second model hop. |
+| D-3 OmniVoice clone (husky refine) | ⚠️ | Depends on upstream instruct stability. |
 | D-4 Cross-lang: ja, sw, zu, es | ✅ | Same speaker identity in four non-English languages. |
-| D-4 Cross-lang: fr | ❌ | Identity degraded in French. Follow-up: French with `instruct=None` preserves identity (✅); the failure is in OmniVoice's French clone when the reference has non-neutral prosody. See § 4. |
+| D-4 Cross-lang: fr | ❌ | Identity degraded in French. Follow-up: French with `instruct=None` preserves identity (✅); the failure is in OmniVoice's French clone when the reference has non-neutral prosody. |
 | D-5 Long-form (32 s) | ✅ | No identity drift across the passage. |
 
-**Conclusion.** Identity preservation and most style instructs
-work well enough for production use. The two failure modes are:
+> **Important caveat (2026-04-12):** The D-2 style results above were
+> initially evaluated without seed control and reported as flat ✅/❌.
+> After adding seed to `clone_refine` and re-evaluating with fixed
+> seeds, all styles showed **significant cross-seed variance**. See § 4d
+> for the full seed-aware analysis and revised production recommendations.
+
+**Conclusion.** Identity preservation with `instruct=None` is solid
+and production-ready. Styled Upload clones (any instruct) are
+**unstable across seeds** — the instruct path on runtime-injected
+OOD embeddings is not production-grade as a deterministic control.
+The specific failure modes are:
 
 1. **CustomVoice's instruct channel ignores emotion labels.**
    "angry", "shouting", "aggressive", and acoustic adjectives like
@@ -219,8 +228,189 @@ moves and what the body does*, not *how the voice sounds* or
 appears to have been trained on a narrower style vocabulary than
 VoiceDesign's.
 
-**Fallback options** (retained for reference, now less likely to
-be needed):
+## 4b. Embedding-space style transfer — 試行と失敗 (2026-04-12)
+
+Branch `experiment/style-strength-control` で、CustomVoice の
+instruct 表現力の制約を embedding 空間操作で突破する 2 つの
+アプローチを実装・検証した。**どちらも知覚的に失敗した。**
+
+### 試行 1: 線形補間 (Linear Interpolation)
+
+```
+blended = (1 - α) * user_emb + α * styled_emb
+```
+
+VoiceDesign で angry な音声を生成し、その ECAPA-TDNN embedding
+を抽出。user embedding と線形補間して CustomVoice に注入。
+
+**結果:** α=0.3 で既に別人の声に聞こえる。α を上げるほど identity
+が完全に失われ、angry の度合いが上がるのではなく単に VoiceDesign
+の話者に置き換わるだけ。**identity と style のトレードオフ曲線が
+存在しない** — identity が先に壊れる。
+
+**原因:** ECAPA-TDNN embedding は話者の identity を全体的にエン
+コードしている。2 人の話者の embedding の中間点は「A っぽくて
+B っぽい声」ではなく**第三の無関係な話者 C** になる。
+
+### 試行 2: Style-Delta (摂動ベース)
+
+```
+blended = user_emb + α * (styled_emb - neutral_emb)
+```
+
+VoiceDesign で angry と neutral の embedding をそれぞれ生成し、
+差分 (style delta) を user embedding に加算。user の位置から
+style の方向にだけ移動させる。
+
+**Cosine 類似度分析は有望だった:**
+
+| α | cosine(result, user) |
+|---|---|
+| 0.3 | 0.9965 |
+| 0.5 | 0.9904 |
+| 1.0 | 0.9636 |
+
+**しかし知覚的結果はほぼ同じだった:** α=0.3 で別人に聞こえる。
+embedding 空間での cosine similarity が高くても、CustomVoice の
+生成器 (codec_embedding → talker) は微小な摂動にも敏感で、人間の
+知覚上の identity が維持されない。**Embedding 空間での距離と知覚
+上の identity は非線形に対応している。**
+
+### guidance_scale (OmniVoice CFG) の検証
+
+OmniVoice に `guidance_scale` パラメータを露出し、0.5〜8.0 の
+範囲でスイープ。**知覚上の変化はほぼゼロ。** Clone モードでは
+conditional と unconditional の出力差が元から小さいため、CFG
+スケールを変えても効果が出ない。
+
+### 結論と今後のアプローチ
+
+Embedding 空間での操作は identity 保持と style 付与を両立する
+のに適していない。CustomVoice の codec_embedding → talker の
+パスが embedding の微小な変化に対して非線形に反応するため、
+embedding level での介入は知覚上の identity を破壊する。
+
+**次に試すべきアプローチ** (上から優先度順):
+
+1. **Instruct 自動リライト (方針 4):** 感情ラベルを調音的記述に
+   自動変換。CustomVoice は "tense jaw, clipped consonants" には
+   反応するので、LLM / ルールベースで変換層を挟む。embedding 操作
+   を完全に回避でき、最も低リスク。
+2. **Latent-space 操作:** codec_embedding ではなく talker の中間
+   活性化 (hidden states) レベルで style 情報を注入。embedding
+   より高次元かつ生成器に近い表現空間で操作するため、identity と
+   style の分離がしやすい可能性がある。ただし upstream のモデル
+   内部を深く理解する必要がある。
+3. **Few-shot fine-tuning:** `sft_12hz.py` で user 音声 + 感情
+   ラベルのペアを少数ショットで学習。最も確実だが per-user の
+   コストが高い。
+
+実験コードと 25 件の生成 WAV は `/workspace/audio_out/eval_new/`
+および `/workspace/audio_out/eval_delta/` に残っている。
+
+## 4d. Seed-aware re-evaluation (2026-04-12)
+
+After adding `seed` to `clone_refine` (same mechanism as VoiceDesign's
+`generate_voice_design`), we ran 7 styles × 2 seeds, all direct to
+`/clone_refine` with no orchestrator in the path.
+
+### Findings
+
+1. **Seed determinism works perfectly.** Same seed + same inputs →
+   byte-identical output (md5 verified across 3 repeats).
+
+2. **`instruct=None` (baseline) is stable across seeds.** Both seed=42
+   and seed=123 produce recognisable clones of the original speaker.
+
+3. **All instruct styles are unstable across seeds.** cheerful,
+   whispered, husky, gentle — all show significant variance when seed
+   changes. A style that sounds right on one seed may lose identity
+   or expressiveness on another.
+
+4. **The previous ✅/❌ matrix was single-seed anecdotal.** What we
+   reported as "cheerful ✅" was a lucky seed. Under controlled
+   evaluation, no style is robustly ✅ across seeds.
+
+### Revised production recommendations
+
+| Path | Stability | Recommendation |
+|---|---|---|
+| Upload, `instruct=None` | ✅ stable | **Production-ready.** Recommended default. |
+| Upload, any instruct | ⚠️ seed-dependent | **Experimental.** Requires decode stabilization or generate-rerank. |
+| Design, any instruct | ✅ stable (seed-controlled) | **Production-ready.** VoiceDesign handles all styles. |
+
+### Root cause hypothesis
+
+CustomVoice was trained on 9 preset speakers. Runtime-injected OOD
+embeddings are off-manifold for the instruct conditioning path. The
+speaker slot strongly constrains the generation, and the instruct
+signal is a weak secondary condition that gets amplified or suppressed
+depending on the sampling trajectory. High-entropy decoding
+(temperature=0.9, top_k=50) exposes this instability.
+
+### Next steps (Codex-reviewed priority order)
+
+1. **Decode policy sweep**: Try `do_sample=False`, `temperature` at
+   0.2/0.4/0.6, tighter `top_k`/`top_p` — if lower entropy stabilizes
+   the instruct path, this is the cheapest fix.
+2. **Best-of-N + quality gate**: Generate N candidates, reject by
+   source-embedding cosine, present top survivors.
+3. **Compiler redesign**: Deferred — now positioned as "if instruct
+   path becomes stable, compiler improves semantic resolution" rather
+   than the primary fix.
+
+## 4c. 確定方針 — Codex レビュー (2026-04-12)
+
+§ 4b の実験結果を Codex に相談し、以下の方針が確定した。
+
+### 構造的な理解
+
+CustomVoice は speaker_embedding を主条件、instruct を弱い
+補助条件として扱う。embedding を動かすと style より先に identity
+が壊れるのは偶然ではなく**構造的**。逆に言えば、speaker embedding
+に触らず instruct 側を CustomVoice が理解できる言語に翻訳するのが
+モデルに最も素直な戦略。
+
+### 実装方針 (優先度順)
+
+**1. Instruct 自動リライト (本命、プロダクト路線)**
+
+感情ラベルを調音的記述に自動変換する 2 層構成:
+- **ルールベース辞書**: 高頻度の感情ラベルを確定変換
+- **LLM fallback**: 辞書にない入力のみ LLM で調音的記述に正規化
+
+`style_strength` はリライトの強度段階に接続する:
+
+| style_strength | angry の変換例 |
+|---|---|
+| weak (0.3) | "slightly tenser jaw, a bit more clipped consonants" |
+| medium (0.6) | "tense jaw, clipped consonants, forceful projection" |
+| strong (1.0) | "very tense jaw, sharply clipped consonants, strong projection, high physical energy" |
+
+同様に `bridge_sample_text` の設計も効果がある可能性:
+破裂音・短い句切りを含む文は怒り/強さが出やすい。
+
+**2. Instruct prefix 強度スケーリング (研究スパイク)**
+
+upstream の `text_projection` 後の instruct 由来埋め込みに
+スケール係数 β を掛ける。identity 主条件 (speaker slot) を
+壊さず、補助条件だけ強化できる可能性。最小改変で数日で試せる。
+
+注意: instruct 部分が早い段階で speaker 条件に埋もれるなら
+効きが弱い。
+
+**3. Per-user LoRA fine-tuning (保険、別トラック)**
+
+最も確実だが per-user コスト (学習時間・保存・versioning) が重い。
+今のフェーズでは後回し。
+
+### 打ち止め
+
+- **Embedding 空間操作 (線形補間 / style-delta)**: 原則打ち止め。
+  § 4b で知覚的に失敗することが確定。
+- **OmniVoice guidance_scale**: clone モードで効果なしと確認。
+
+**Fallback options** (retained for reference):
 
 - **F0: ship Design → Refine only.** Keep Option E code-gated behind
   `QWEN_TTS_CLONE_REFINE_ENABLED=0` and document it as experimental.

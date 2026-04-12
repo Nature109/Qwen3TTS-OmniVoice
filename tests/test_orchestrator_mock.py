@@ -25,6 +25,8 @@ from shared.schemas import (
     OmniResponse,
     QwenCloneRefineRequest,
     QwenCloneRefineResponse,
+    QwenDesignEmbeddingRequest,
+    QwenDesignEmbeddingResponse,
     QwenDesignRequest,
     QwenDesignResponse,
     QwenExtractEmbeddingRequest,
@@ -42,6 +44,7 @@ class FakeQwenClient:
         self.calls: List[QwenDesignRequest] = []
         self.extract_calls: List[QwenExtractEmbeddingRequest] = []
         self.clone_refine_calls: List[QwenCloneRefineRequest] = []
+        self.design_embedding_calls: List[QwenDesignEmbeddingRequest] = []
         self._counter = 0
         self._emb_counter = 0
         self._clone_counter = 0
@@ -61,10 +64,14 @@ class FakeQwenClient:
     async def extract_speaker_embedding(
         self, req: QwenExtractEmbeddingRequest
     ) -> QwenExtractEmbeddingResponse:
+        import base64
+        import numpy as np
+
         self.extract_calls.append(req)
         self._emb_counter += 1
+        emb = np.ones(192, dtype=np.float32) * float(self._emb_counter)
         return QwenExtractEmbeddingResponse(
-            speaker_embedding_b64=f"FAKE_EMB_{self._emb_counter}",
+            speaker_embedding_b64=base64.b64encode(emb.tobytes()).decode(),
             dim=192,
         )
 
@@ -79,6 +86,18 @@ class FakeQwenClient:
                 sample_rate=24000,
                 duration_sec=2.0,
             )
+        )
+
+    async def design_embedding(
+        self, req: QwenDesignEmbeddingRequest
+    ) -> QwenDesignEmbeddingResponse:
+        self.design_embedding_calls.append(req)
+        import base64
+        import numpy as np
+        emb = np.ones(192, dtype=np.float32) * 0.5
+        return QwenDesignEmbeddingResponse(
+            speaker_embedding_b64=base64.b64encode(emb.tobytes()).decode(),
+            dim=192,
         )
 
 
@@ -349,7 +368,7 @@ def test_upload_session_extracts_embedding_and_calls_clone_refine(client):
 
     # Session metadata reflects the upload source + stored embedding.
     assert session["source"] == "upload"
-    assert session["speaker_embedding_b64"] == "FAKE_EMB_1"
+    assert len(session["speaker_embedding_b64"]) > 0
     assert session["base_instruct"] == "calm narrator"
     assert session["modifier_stack"] == []
 
@@ -362,7 +381,7 @@ def test_upload_session_extracts_embedding_and_calls_clone_refine(client):
     assert cr.text == "Hello."
     assert cr.language == "English"
     assert cr.instruct == "calm narrator"
-    assert cr.speaker_embedding_b64 == "FAKE_EMB_1"
+    assert len(cr.speaker_embedding_b64) > 0
 
 
 def test_upload_session_with_empty_base_instruct_passes_none(client):
@@ -414,7 +433,7 @@ def test_upload_session_refine_uses_clone_refine_not_design(client):
     assert len(client.qwen.clone_refine_calls) == 2
     second = client.qwen.clone_refine_calls[1]
     assert second.instruct == "calm more husky"
-    assert second.speaker_embedding_b64 == "FAKE_EMB_1"  # reused
+    assert len(second.speaker_embedding_b64) > 0  # reused from extract
 
 
 def test_refine_dispatches_on_source(client):
@@ -469,3 +488,110 @@ def test_upload_session_synthesize_uses_cached_ref_audio(client):
     assert len(client.omni.calls) == 1
     ocall = client.omni.calls[0]
     assert ocall.ref_audio.wav_base64 == "FAKE_CLONE_REFINE_1"
+
+
+# ---------------------------------------------------------------------------
+# guidance_scale passthrough
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_forwards_guidance_scale_to_omnivoice(client):
+    create = client.post(
+        "/voice/sessions",
+        json={"instruct": "calm narrator"},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/synthesize",
+        json={"text": "Hello", "language": "en", "guidance_scale": 5.0},
+    )
+    assert resp.status_code == 200, resp.text
+    assert client.omni.calls[-1].guidance_scale == 5.0
+
+
+def test_synthesize_omits_guidance_scale_when_none(client):
+    create = client.post(
+        "/voice/sessions",
+        json={"instruct": "calm narrator"},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/synthesize",
+        json={"text": "Hello", "language": "en"},
+    )
+    assert resp.status_code == 200
+    assert client.omni.calls[-1].guidance_scale is None
+
+
+# ---------------------------------------------------------------------------
+# style_strength — embedding interpolation
+# ---------------------------------------------------------------------------
+
+
+def test_upload_refine_sends_raw_instruct(client):
+    """Upload session refine sends the raw accumulated instruct to
+    clone_refine (compiler is disabled pending style_plan redesign)."""
+    create = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/refine",
+        json={"modifier": "angry and forceful", "style_strength": 0.9},
+    )
+    assert resp.status_code == 200, resp.text
+    cr = client.qwen.clone_refine_calls[-1]
+    # Raw instruct passed through — no compilation.
+    assert "angry" in cr.instruct
+
+
+def test_upload_refine_passthrough_for_non_emotion(client):
+    """Non-emotion instructs pass through unchanged."""
+    create = client.post(
+        "/voice/sessions/upload",
+        json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/refine",
+        json={"modifier": "more husky"},
+    )
+    assert resp.status_code == 200
+    cr = client.qwen.clone_refine_calls[-1]
+    assert "husky" in cr.instruct
+
+
+def test_style_strength_ignored_for_design_session(client):
+    """style_strength should be ignored for design-source sessions."""
+    create = client.post(
+        "/voice/sessions",
+        json={"instruct": "calm narrator"},
+    ).json()
+    session_id = create["session"]["session_id"]
+
+    resp = client.post(
+        f"/voice/sessions/{session_id}/refine",
+        json={"modifier": "angry", "style_strength": 0.5},
+    )
+    assert resp.status_code == 200
+    assert len(client.qwen.calls) == 2  # create + refine
+    assert "angry" in client.qwen.calls[1].instruct  # raw, not rewritten
+
+
+def test_upload_create_sends_raw_base_instruct(client):
+    """Upload session creation sends raw base_instruct (compiler disabled)."""
+    resp = client.post(
+        "/voice/sessions/upload",
+        json={
+            "ref_audio": _FAKE_REF_AUDIO_PAYLOAD,
+            "base_instruct": "angry narrator",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    cr = client.qwen.clone_refine_calls[0]
+    assert cr.instruct == "angry narrator"

@@ -32,6 +32,8 @@ from shared.schemas import (
     QWEN_SUPPORTED_LANGUAGES,
     QwenCloneRefineRequest,
     QwenCloneRefineResponse,
+    QwenDesignEmbeddingRequest,
+    QwenDesignEmbeddingResponse,
     QwenDesignRequest,
     QwenDesignResponse,
     QwenExtractEmbeddingRequest,
@@ -210,6 +212,56 @@ async def design(req: QwenDesignRequest) -> QwenDesignResponse:
 
 
 @app.post(
+    "/design_embedding",
+    response_model=QwenDesignEmbeddingResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+)
+async def design_embedding(
+    req: QwenDesignEmbeddingRequest,
+) -> QwenDesignEmbeddingResponse:
+    """Generate styled speech via VoiceDesign and return its speaker embedding.
+
+    Combines /design + /extract_speaker_embedding in one round-trip.
+    Used by the orchestrator's style-blending path to obtain a styled
+    embedding that gets interpolated with a user's real embedding.
+    """
+    if req.language not in QWEN_SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Language '{req.language}' not supported by Qwen3-TTS. "
+                f"Supported: {sorted(QWEN_SUPPORTED_LANGUAGES)}"
+            ),
+        )
+
+    backend = _backend
+    if backend is None:
+        raise HTTPException(status_code=503, detail="Qwen3-TTS backend not loaded.")
+
+    extract = getattr(backend, "design_and_extract_embedding", None)
+    if not callable(extract):
+        raise HTTPException(
+            status_code=503,
+            detail="Backend does not support design_and_extract_embedding.",
+        )
+
+    try:
+        emb = await asyncio.to_thread(
+            extract, req.text, req.language, req.instruct,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return QwenDesignEmbeddingResponse(
+        speaker_embedding_b64=_embedding_to_b64(emb),
+        dim=int(emb.shape[0]),
+    )
+
+
+@app.post(
     "/extract_speaker_embedding",
     response_model=QwenExtractEmbeddingResponse,
     responses={
@@ -314,6 +366,7 @@ async def clone_refine(req: QwenCloneRefineRequest) -> QwenCloneRefineResponse:
             req.language,
             req.instruct,
             emb,
+            req.seed,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

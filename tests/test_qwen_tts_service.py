@@ -122,6 +122,7 @@ class FakeQwen3TTSBackend:
         language: str,
         instruct: Optional[str],
         speaker_embedding: np.ndarray,
+        seed: Optional[int] = None,
     ) -> Tuple[np.ndarray, int]:
         self.clone_refine_calls.append(
             {
@@ -130,6 +131,7 @@ class FakeQwen3TTSBackend:
                 "instruct": instruct,
                 "speaker_embedding_shape": tuple(speaker_embedding.shape),
                 "speaker_embedding_dtype": str(speaker_embedding.dtype),
+                "seed": seed,
             }
         )
         if not self._clone_refine_enabled:

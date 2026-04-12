@@ -14,6 +14,8 @@ from shared.schemas import (
     OmniResponse,
     QwenCloneRefineRequest,
     QwenCloneRefineResponse,
+    QwenDesignEmbeddingRequest,
+    QwenDesignEmbeddingResponse,
     QwenDesignRequest,
     QwenDesignResponse,
     QwenExtractEmbeddingRequest,
@@ -31,6 +33,10 @@ class QwenTTSClient(Protocol):
     async def clone_refine(
         self, req: QwenCloneRefineRequest
     ) -> QwenCloneRefineResponse: ...
+
+    async def design_embedding(
+        self, req: QwenDesignEmbeddingRequest
+    ) -> QwenDesignEmbeddingResponse: ...
 
 
 class OmniVoiceClient(Protocol):
@@ -72,6 +78,17 @@ class HttpQwenTTSClient:
             )
             resp.raise_for_status()
             return QwenCloneRefineResponse.model_validate(resp.json())
+
+    async def design_embedding(
+        self, req: QwenDesignEmbeddingRequest
+    ) -> QwenDesignEmbeddingResponse:
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                f"{self._base_url}/design_embedding",
+                json=req.model_dump(),
+            )
+            resp.raise_for_status()
+            return QwenDesignEmbeddingResponse.model_validate(resp.json())
 
 
 class HttpOmniVoiceClient:

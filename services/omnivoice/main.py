@@ -154,6 +154,7 @@ async def clone(req: OmniCloneRequest) -> OmniResponse:
         req.ref_text,
         req.speed,
         req.duration_sec,
+        req.guidance_scale,
     )
     return OmniResponse(audio=_wav_to_payload(wav, sr))
 
