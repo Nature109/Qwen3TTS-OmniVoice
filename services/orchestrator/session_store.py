@@ -41,6 +41,8 @@ class SessionStore(Protocol):
         seed: Optional[int],
         source: VoiceSessionSource = "design",
         speaker_embedding_b64: Optional[str] = None,
+        baseline_ref_audio_id: Optional[str] = None,
+        baseline_ref_audio: Optional[AudioPayload] = None,
     ) -> VoiceSession: ...
 
     def get(self, session_id: str) -> Optional[VoiceSession]: ...
@@ -85,6 +87,8 @@ class InMemorySessionStore:
         seed: Optional[int],
         source: VoiceSessionSource = "design",
         speaker_embedding_b64: Optional[str] = None,
+        baseline_ref_audio_id: Optional[str] = None,
+        baseline_ref_audio: Optional[AudioPayload] = None,
     ) -> VoiceSession:
         now = _now_iso()
         session_id = _new_id("sess")
@@ -99,12 +103,15 @@ class InMemorySessionStore:
             ref_audio_id=ref_audio_id,
             source=source,
             speaker_embedding_b64=speaker_embedding_b64,
+            baseline_ref_audio_id=baseline_ref_audio_id,
             created_at=now,
             updated_at=now,
         )
         with self._lock:
             self._sessions[session_id] = session
             self._ref_audios[ref_audio_id] = ref_audio
+            if baseline_ref_audio_id and baseline_ref_audio:
+                self._ref_audios[baseline_ref_audio_id] = baseline_ref_audio
         return session
 
     def get(self, session_id: str) -> Optional[VoiceSession]:
@@ -224,6 +231,8 @@ class RedisSessionStore:
         seed: Optional[int],
         source: VoiceSessionSource = "design",
         speaker_embedding_b64: Optional[str] = None,
+        baseline_ref_audio_id: Optional[str] = None,
+        baseline_ref_audio: Optional[AudioPayload] = None,
     ) -> VoiceSession:
         now = _now_iso()
         session_id = _new_id("sess")
@@ -238,12 +247,15 @@ class RedisSessionStore:
             ref_audio_id=ref_audio_id,
             source=source,
             speaker_embedding_b64=speaker_embedding_b64,
+            baseline_ref_audio_id=baseline_ref_audio_id,
             created_at=now,
             updated_at=now,
         )
         pipe = self._r.pipeline()
         self._set(pipe, _session_key(session_id), session.model_dump_json())
         self._set(pipe, _ref_key(ref_audio_id), ref_audio.model_dump_json())
+        if baseline_ref_audio_id and baseline_ref_audio:
+            self._set(pipe, _ref_key(baseline_ref_audio_id), baseline_ref_audio.model_dump_json())
         pipe.execute()
         return session
 

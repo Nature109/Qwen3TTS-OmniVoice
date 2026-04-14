@@ -59,6 +59,8 @@ class FakeOmniVoiceBackend:
         speed: Optional[float] = None,
         duration_sec: Optional[float] = None,
         guidance_scale: Optional[float] = None,
+        position_temperature: Optional[float] = None,
+        class_temperature: Optional[float] = None,
     ) -> Tuple[np.ndarray, int]:
         self.clone_calls.append(
             {
@@ -71,6 +73,8 @@ class FakeOmniVoiceBackend:
                 "speed": speed,
                 "duration_sec": duration_sec,
                 "guidance_scale": guidance_scale,
+                "position_temperature": position_temperature,
+                "class_temperature": class_temperature,
             }
         )
         # Encode the language into the frequency so round-trip tests

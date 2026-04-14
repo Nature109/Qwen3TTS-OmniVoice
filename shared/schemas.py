@@ -143,6 +143,23 @@ class QwenCloneRefineRequest(BaseModel):
                     "torch.manual_seed(seed) is called before inference. "
                     "Same seed + same inputs → same output.",
     )
+    do_sample: Optional[bool] = Field(
+        None,
+        description="Whether to use sampling. None uses upstream default (True).",
+    )
+    temperature: Optional[float] = Field(
+        None,
+        description="Sampling temperature. None uses upstream default (0.9). "
+                    "Lower values reduce entropy and may stabilize instruct following.",
+    )
+    top_k: Optional[int] = Field(
+        None,
+        description="Top-k sampling. None uses upstream default (50).",
+    )
+    top_p: Optional[float] = Field(
+        None,
+        description="Top-p (nucleus) sampling. None uses upstream default (1.0).",
+    )
 
 
 class QwenCloneRefineResponse(BaseModel):
@@ -176,6 +193,17 @@ class OmniCloneRequest(BaseModel):
         description="Classifier-free guidance scale for OmniVoice clone. "
                     "Higher values increase fidelity to the reference voice. "
                     "Default (None) uses the model default of 2.0.",
+    )
+    position_temperature: Optional[float] = Field(
+        None,
+        description="Temperature for mask position selection in OmniVoice. "
+                    "0 = deterministic (greedy), default 5.0. "
+                    "Primary source of OmniVoice output non-determinism.",
+    )
+    class_temperature: Optional[float] = Field(
+        None,
+        description="Temperature for token class sampling in OmniVoice. "
+                    "0 = deterministic (greedy), default 0.0 (already greedy).",
     )
 
 
@@ -372,6 +400,12 @@ class VoiceSession(BaseModel):
         description="Populated only when source='upload'. Opaque embedding "
                     "forwarded to Qwen3-TTS /clone_refine on every refine.",
     )
+    baseline_ref_audio_id: Optional[str] = Field(
+        None,
+        description="Immutable anchor: the instruct=None neutral clone "
+                    "created at Upload session init. Used as the identity "
+                    "gate reference. Never overwritten by refines.",
+    )
     prompt_compiler_state: Optional[PromptCompilerState] = Field(
         None,
         description="Derived cache: compiled instruct for Upload sessions. "
@@ -388,8 +422,25 @@ class VoiceSession(BaseModel):
         return " ".join(p.strip() for p in parts if p and p.strip())
 
 
+class CandidateInfo(BaseModel):
+    """Metadata for a single candidate in a Best-of-N refine."""
+
+    seed: int
+    source_cos: Optional[float] = None
+    baseline_cos: Optional[float] = None
+    duration_sec: Optional[float] = None
+    accepted: bool = False
+    rejected: bool = False
+    rejection_reason: Optional[str] = None
+
+
 class VoiceSessionResponse(BaseModel):
     session: VoiceSession
+    candidates: Optional[list[CandidateInfo]] = Field(
+        None,
+        description="Present only on Upload refine responses. Shows the "
+                    "N candidates that were generated and their scores.",
+    )
 
 
 class SynthesizeResponse(BaseModel):

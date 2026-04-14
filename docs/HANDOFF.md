@@ -359,6 +359,140 @@ depending on the sampling trajectory. High-entropy decoding
    path becomes stable, compiler improves semantic resolution" rather
    than the primary fix.
 
+## 4e. Phase 1b: Best-of-N pipeline validation (2026-04-13)
+
+Full end-to-end orchestrator integration of Best-of-N + low-entropy
+decode + cosine gate, tested on GPU with a real human recording.
+
+### Implementation
+
+- Upload create: always generates baseline neutral clone first
+  (instruct=None, low_entropy) as immutable identity anchor
+- Upload refine: generates N=3 candidates from curated seed bank
+  [42, 7, 99] with low_entropy profile (T=0.3, k=20, p=0.9)
+- Cosine gate: source_cos < 0.95 → hard reject
+- Winner: highest source_cos among passing candidates
+- Fallback: if all candidates rejected, use baseline neutral clone
+- Response includes per-candidate metadata (scores, accept/reject)
+
+### Results
+
+| Test | Qwen reference | OmniVoice synth |
+|---|---|---|
+| Cheerful | ✅ identity + style | ✅ English preserved; ⚠️ Japanese slightly attenuated |
+| Angry articulatory | ⚠️ identity OK but sounds cheerful, not angry | ✅ OmniVoice synth actually sounds angrier |
+| Raw angry label | ✅ identity, ❌ no anger | ❌ no anger |
+| Baseline | ✅ identity stable | — |
+
+Cosine gate worked: Test 3 seed=7 (source_cos=0.9461) was correctly
+rejected.
+
+### Key findings
+
+1. **Cheerful is production-candidate.** End-to-end success with
+   identity + style preservation through OmniVoice.
+
+2. **OmniVoice does NOT stably amplify style cues.** A single-shot
+   observation suggested OmniVoice might amplify subtle anger from
+   the reference, but follow-up reproduction (3 repeats) showed 0/3
+   success. The original observation was OmniVoice sampling variance.
+   However, **target text prosodic affordance is real**: anger-
+   affording text ("Stop right there...") produced angry-sounding
+   output 2/2, while neutral text did not. Final OmniVoice output
+   emotion depends on reference cue × target text semantics, not
+   reference alone.
+
+3. **Angry is speaker-dependent, not model-broken.** The test
+   speaker's recording is a subdued/downbeat voice. The prosodic
+   distance from this baseline to "angry" is large. CustomVoice's
+   instruct cannot overcome the embedding's prosodic constraint.
+   Cheerful (upward energy shift) works because it's a shorter
+   distance from the speaker's natural range.
+
+4. **Low-entropy baseline has slightly drawn-out pronunciation.**
+   Not a blocker (baseline is primarily an identity anchor), but
+   user-facing neutral output might benefit from a default-profile
+   variant.
+
+### Revised product strategy (Codex-confirmed)
+
+| Upload path | Stability | Recommendation |
+|---|---|---|
+| Neutral clone (`instruct=None`) | ✅ stable | **Production default.** |
+| Near-field style (cheerful, gentle, whispered, husky) | ✅ practical with Best-of-N | **Production-candidate.** Speaker-dependent. |
+| Far-field style (angry, shouting, forceful) | ⚠️ speaker-dependent | **Experimental.** Recommend Design session for strong emotion shifts. |
+| Design session (any style) | ✅ stable | **Production-ready.** Full natural-language control. |
+
+### Speaker prosodic range constraint
+
+Upload styled refine success depends on the distance between the
+reference speaker's natural prosodic range and the target style.
+Styles that align with the speaker's habitual register (e.g.
+cheerful for an energetic speaker, gentle for a calm speaker) are
+more likely to succeed. Styles that require a large prosodic shift
+(e.g. angry for a subdued speaker) may not pass the identity gate.
+
+This should be surfaced in UX:
+- "Upload styled refine works best for styles near your natural voice"
+- "For dramatic emotion changes, use Design session"
+
+## 4f. Bridge text + target text affordance (2026-04-13)
+
+Follow-up experiment to determine whether anger-affording
+`bridge_sample_text` helps embed anger cues in the Qwen reference.
+
+### Setup
+Fixed: speaker embedding, seed bank [42,7,99], low_entropy decode,
+angry articulatory instruct. Variable: bridge_sample_text only.
+
+4 bridge texts tested:
+- neutral: "Hello, this is a sample of my voice..."
+- imperative: "Stop right there. I told you not to do that again."
+- clipped: "No. Listen to me. Stop that right now."
+- tense: "Enough. I said stop. Right now. Do you hear me?"
+
+Each winner synthesized with both neutral and anger-affording target
+text via OmniVoice.
+
+### Results
+
+1. **Bridge text does help Qwen reference sound angrier.** ✅
+   Anger-affording bridge text produces Qwen references with more
+   anger cues than neutral bridge text.
+
+2. **Target text effect >> bridge text effect.** The anger-
+   affording target text ("Stop right there...") consistently
+   produces angry-sounding OmniVoice output regardless of which
+   bridge text was used. Bridge text differences, while audible
+   on the Qwen reference, are largely washed out by the target
+   text's prosodic influence on OmniVoice.
+
+3. **Combination (angry bridge + angry target) is not notably
+   stronger than angry target alone.** The target text is the
+   dominant factor for final OmniVoice output emotion.
+
+### Implications
+
+- **For final output quality:** target text content matters more
+  than reference style cues. OmniVoice's prosody generation is
+  heavily driven by the target text semantics/structure.
+- **bridge_sample_text optimization is useful but secondary.**
+  It helps Qwen produce better references, but OmniVoice's
+  target-text-driven prosody is the dominant factor.
+- **This is a fundamental characteristic of the OmniVoice clone
+  architecture**, not a bug. Clone models transfer identity from
+  reference but derive prosody primarily from target text.
+
+### Two-layer style model (confirmed)
+
+| Layer | Controls | Dominant for |
+|---|---|---|
+| Qwen reference (instruct + bridge text) | Speaker identity + style cues | Identity |
+| OmniVoice target text | Prosody, pacing, emotion expression | Final emotion |
+
+The system has two independent style levers. Upload refine controls
+the first; the user's input text naturally controls the second.
+
 ## 4c. 確定方針 — Codex レビュー (2026-04-12)
 
 § 4b の実験結果を Codex に相談し、以下の方針が確定した。
@@ -547,13 +681,40 @@ requires a deliberate refactor, not a drive-by edit.
 | Change Qwen3-TTS model path | `QWEN_TTS_MODEL_PATH` env var. For Option E: `QWEN_TTS_BASE_MODEL_PATH` + `QWEN_TTS_CUSTOM_VOICE_MODEL_PATH`. |
 | Debug why tests pass but real stack fails | Check the fake backend in the test file. If the fake returns something the real backend wouldn't, the contract is wrong. Then check `main.py` for missing input validation (e.g. did the test skip a `raise HTTPException` path?). |
 
+## 4g. OmniVoice deterministic decode (2026-04-13)
+
+`position_temperature` and `class_temperature` exposed on
+`OmniCloneRequest` schema, OmniVoice backend, and endpoint.
+
+### Determinism test results
+
+| Condition | position_temp | class_temp | Deterministic |
+|---|---|---|---|
+| default | 5.0 | 0.0 | ❌ (3/3 different md5) |
+| **pos=0, cls=0** | **0.0** | **0.0** | **✅ (3/3 identical md5)** |
+| **pos=0 only** | **0.0** | (default) | **✅ (3/3 identical md5)** |
+| pos=1, cls=0 | 1.0 | 0.0 | ❌ (3/3 different) |
+
+**`position_temperature=0` alone is sufficient for full determinism.**
+`class_temperature` is already 0 by default and has no additional
+effect. Any `position_temperature > 0` introduces non-determinism.
+
+The md5 for `pos=0` and `pos=0,cls=0` was identical, confirming
+that `class_temperature` contributes nothing when already at default.
+
+This resolves the OmniVoice evaluation reliability issue: all future
+A/B comparisons of OmniVoice output can use `position_temperature=0`
+to eliminate sampling variance.
+
 ## 8. Open questions / where fresh eyes would help
 
-- **Empirical Option E quality.** The single biggest unknown. Wire-
-  level already passes on a single-GPU host (§ 3a); what remains is
-  a human listen-through with a real out-of-distribution recording
-  to confirm identity preservation, style control, and cross-language
-  identity. Resolvable in an hour if someone records 10 s of audio.
+- **Speaker-dependent angry validation.** The tested speaker
+  (subdued female) cannot produce angry. Need to test with an
+  energetic/assertive speaker to confirm the prosodic range
+  hypothesis. If angry works with a different speaker, the
+  limitation is speaker-dependent, not model-wide.
+- **Upload → Design fallback UX.** When Upload styled refine
+  fails for a hard style, how to guide the user to Design session?
 - **Concurrency under real load.** The `_SlotPool` + lock design
   serializes all clone_refine calls. Is that OK for a 10-req/s
   workload? A benchmark on a 2-GPU host would tell us. First data

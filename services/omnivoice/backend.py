@@ -28,6 +28,8 @@ class OmniVoiceBackend(Protocol):
         speed: Optional[float] = None,
         duration_sec: Optional[float] = None,
         guidance_scale: Optional[float] = None,
+        position_temperature: Optional[float] = None,
+        class_temperature: Optional[float] = None,
     ) -> Tuple[np.ndarray, int]:
         """Clone ``ref_audio`` and synthesize ``text`` in ``language``.
 
@@ -104,6 +106,8 @@ class RealOmniVoiceBackend:
         speed: Optional[float] = None,
         duration_sec: Optional[float] = None,
         guidance_scale: Optional[float] = None,
+        position_temperature: Optional[float] = None,
+        class_temperature: Optional[float] = None,
     ) -> Tuple[np.ndarray, int]:
         torch = self._torch
         ref_np, ref_sr = ref_audio
@@ -121,6 +125,10 @@ class RealOmniVoiceBackend:
         gen_kwargs = {}
         if guidance_scale is not None:
             gen_kwargs["guidance_scale"] = guidance_scale
+        if position_temperature is not None:
+            gen_kwargs["position_temperature"] = position_temperature
+        if class_temperature is not None:
+            gen_kwargs["class_temperature"] = class_temperature
 
         with torch.no_grad():
             audios = self._model.generate(

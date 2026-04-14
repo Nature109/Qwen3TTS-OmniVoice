@@ -64,7 +64,7 @@ voice-design-research/
 - **Phase 2 — OmniVoice 側 (完了)**: `RealOmniVoiceBackend` + Protocol抽象化 + FakeBackendでのHTTP/ref audio/language検証
 - **Phase 3 (完了)**: `RedisSessionStore` 追加 (永続化 + マルチレプリカ対応)、optimistic locking、fakeredisによる単体+統合テスト
 - **Phase 4 (完了)**: 3サービスのDockerfile + docker-compose.yml (GPU + Redis) + CPU-only override、`docker compose up` で全スタック起動可能
-- **Option E: Upload → Refine (完了, GPU実機検証済み)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding (dim=2048) を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。2026-04-12 に人の耳での品質検証完了: **identity 保持 ✅、style control 4/5 ✅ (husky/cheerful/whispered/gentle が有効、angry は感情ラベルでは効かないが調音的記述で回避可能)、cross-language identity 4/5 ✅ (French は instruct なしなら ✅、styled reference との組み合わせで劣化)**。詳細は [`docs/HANDOFF.md`](docs/HANDOFF.md) § 4 参照。
+- **Option E: Upload → Refine (完了, Best-of-N pipeline 検証済み)**: ユーザーがアップロードした参照音声に対して自由形式 instruct で refine できる機能。Qwen3-TTS CustomVoice の `codec_embedding` テーブルに runtime でユーザーの ECAPA-TDNN speaker embedding (dim=2048) を注入するスロット方式。`QWEN_TTS_CLONE_REFINE_ENABLED=1` でオプトイン。**Best-of-N (N=3) + low-entropy decode (T=0.3) + cosine identity gate** により near-field style (cheerful/gentle/whispered/husky) は production-candidate。far-field style (angry/shouting) は参照音声の prosodic range に依存し speaker-dependent。詳細は [`docs/HANDOFF.md`](docs/HANDOFF.md) § 4e 参照。
 - **Gradio UI (完了)**: `services/gradio_ui/` にGradioベースのWebフロントエンドを追加。Design(ゼロから) / Upload(参照音声から) のソース切替、Qwen-only / Qwen→OmniVoice パイプラインの出力切替、10言語(Qwen) + 34言語プリセット(日本語注釈付き) + 自由入力(OmniVoice) の言語選択。`docker compose up gradio_ui` で `http://localhost:7860` にアクセス可能。
 - **合計 77 tests passing** (GPU不要、CPU-only環境で実行可能)
 

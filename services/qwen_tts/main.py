@@ -359,6 +359,16 @@ async def clone_refine(req: QwenCloneRefineRequest) -> QwenCloneRefineResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    decode_kwargs = {}
+    if req.do_sample is not None:
+        decode_kwargs["do_sample"] = req.do_sample
+    if req.temperature is not None:
+        decode_kwargs["temperature"] = req.temperature
+    if req.top_k is not None:
+        decode_kwargs["top_k"] = req.top_k
+    if req.top_p is not None:
+        decode_kwargs["top_p"] = req.top_p
+
     try:
         wav, sr = await asyncio.to_thread(
             refine,
@@ -367,6 +377,7 @@ async def clone_refine(req: QwenCloneRefineRequest) -> QwenCloneRefineResponse:
             req.instruct,
             emb,
             req.seed,
+            **decode_kwargs,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

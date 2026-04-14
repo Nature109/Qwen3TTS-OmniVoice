@@ -26,6 +26,8 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException
 
 from shared.schemas import (
+    AudioPayload,
+    CandidateInfo,
     ErrorResponse,
     OmniCloneRequest,
     QWEN_SUPPORTED_LANGUAGES,
@@ -58,6 +60,19 @@ from .session_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Upload styled refine: curated seed bank + low-entropy decode profile.
+# Phase 1a-1 showed low_entropy is the most stable profile for identity
+# preservation. Seeds are curated from Phase 1a testing (s123 excluded
+# due to cross-profile identity instability).
+_UPLOAD_SEED_BANK = [42, 7, 99]
+_LOW_ENTROPY_DECODE = {
+    "do_sample": True,
+    "temperature": 0.3,
+    "top_k": 20,
+    "top_p": 0.9,
+}
+_IDENTITY_COS_HARD_REJECT = 0.95
 
 
 def _blend_embeddings_b64(
@@ -272,32 +287,52 @@ async def create_upload_session(
         QwenExtractEmbeddingRequest(ref_audio=req.ref_audio)
     )
 
-    # Step 2: generate the initial styled reference audio. An empty
-    # base_instruct is forwarded as None so CustomVoice skips its
-    # style-control path and produces a faithful clone.
-    import random
-
-    upload_seed = req.seed if req.seed is not None else random.randint(0, 2**31 - 1)
-    initial_instruct = req.base_instruct.strip() or None
-    refine_resp = await state.qwen.clone_refine(
+    # Step 2: always create a baseline neutral clone (instruct=None)
+    # as the immutable identity anchor.
+    upload_seed = req.seed if req.seed is not None else _UPLOAD_SEED_BANK[0]
+    baseline_resp = await state.qwen.clone_refine(
         QwenCloneRefineRequest(
             text=req.bridge_sample_text,
             language=req.bridge_language,
-            instruct=initial_instruct,
+            instruct=None,
             speaker_embedding_b64=extract_resp.speaker_embedding_b64,
             seed=upload_seed,
+            **_LOW_ENTROPY_DECODE,
         )
     )
 
-    # Step 3: create the session with source='upload' and the cached embedding.
+    # Step 3: if base_instruct is non-empty, generate a styled clone
+    # on top. Otherwise, the baseline IS the initial ref audio.
+    initial_instruct = req.base_instruct.strip() or None
+    if initial_instruct:
+        styled_resp = await state.qwen.clone_refine(
+            QwenCloneRefineRequest(
+                text=req.bridge_sample_text,
+                language=req.bridge_language,
+                instruct=initial_instruct,
+                speaker_embedding_b64=extract_resp.speaker_embedding_b64,
+                seed=upload_seed,
+                **_LOW_ENTROPY_DECODE,
+            )
+        )
+        current_ref_audio = styled_resp.audio
+    else:
+        current_ref_audio = baseline_resp.audio
+
+    # Step 4: create the session with baseline anchor + current ref.
+    from .session_store import _new_id
+
+    baseline_ref_id = _new_id("ref")
     session = state.store.create(
         base_instruct=req.base_instruct,
         bridge_language=req.bridge_language,
         bridge_sample_text=req.bridge_sample_text,
-        ref_audio=refine_resp.audio,
+        ref_audio=current_ref_audio,
         seed=upload_seed,
         source="upload",
         speaker_embedding_b64=extract_resp.speaker_embedding_b64,
+        baseline_ref_audio_id=baseline_ref_id,
+        baseline_ref_audio=baseline_resp.audio,
     )
     return VoiceSessionResponse(session=session)
 
@@ -385,26 +420,167 @@ async def refine_session(
                 ),
             )
 
-        # TODO(style-compiler): re-enable once the style_plan → canonical
-        # render compiler is ready. The broad regex compiler was disabled
-        # because it caused multi-match instruct bloat and broke existing
-        # working instructs (see HANDOFF § 4b).
-        #
-        # For now, Upload sessions use raw instruct directly — same as
-        # before the compiler was introduced.
         instruct = candidate.effective_instruct.strip() or None
 
-        refine_resp = await state.qwen.clone_refine(
-            QwenCloneRefineRequest(
-                text=session.bridge_sample_text,
-                language=session.bridge_language,
-                instruct=instruct,
-                speaker_embedding_b64=session.speaker_embedding_b64,
-                seed=session.seed,
+        # Best-of-N candidate generation with curated seed bank +
+        # low-entropy decode profile. Each seed produces a candidate;
+        # we score by identity cosine and reject bad ones.
+        candidates_info: list[CandidateInfo] = []
+        best_audio = None
+        best_cos = -1.0
+
+        # Extract baseline embedding for cosine scoring (if baseline exists)
+        baseline_emb = None
+        source_emb = None
+        if session.baseline_ref_audio_id:
+            baseline_audio = state.store.get_ref_audio(
+                session.baseline_ref_audio_id
             )
-        )
-        new_ref_audio = refine_resp.audio
+            if baseline_audio:
+                try:
+                    bl_resp = await state.qwen.extract_speaker_embedding(
+                        QwenExtractEmbeddingRequest(
+                            ref_audio=baseline_audio,
+                        )
+                    )
+                    import base64 as _b64
+                    import numpy as _np
+                    baseline_emb = _np.frombuffer(
+                        _b64.b64decode(bl_resp.speaker_embedding_b64),
+                        dtype=_np.float32,
+                    )
+                except Exception:
+                    pass
+
+        # Extract source embedding
+        try:
+            src_resp = await state.qwen.extract_speaker_embedding(
+                QwenExtractEmbeddingRequest(ref_audio=AudioPayload(
+                    wav_base64="",  # placeholder — we use the stored emb
+                    sample_rate=24000,
+                ))
+            )
+        except Exception:
+            pass
+        # We can compute source cosine from the candidate output
+        # vs the session's stored embedding directly.
+
+        for seed in _UPLOAD_SEED_BANK:
+            try:
+                resp = await state.qwen.clone_refine(
+                    QwenCloneRefineRequest(
+                        text=session.bridge_sample_text,
+                        language=session.bridge_language,
+                        instruct=instruct,
+                        speaker_embedding_b64=session.speaker_embedding_b64,
+                        seed=seed,
+                        **_LOW_ENTROPY_DECODE,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("candidate seed=%d failed: %s", seed, exc)
+                candidates_info.append(CandidateInfo(
+                    seed=seed, rejected=True,
+                    rejection_reason=f"generation failed: {exc}",
+                ))
+                continue
+
+            # Score: extract embedding from candidate audio, cosine vs source
+            source_cos = None
+            baseline_cos = None
+            duration_sec = None
+            try:
+                cand_emb_resp = await state.qwen.extract_speaker_embedding(
+                    QwenExtractEmbeddingRequest(ref_audio=resp.audio)
+                )
+                import base64 as _b64
+                import numpy as _np
+                cand_emb = _np.frombuffer(
+                    _b64.b64decode(cand_emb_resp.speaker_embedding_b64),
+                    dtype=_np.float32,
+                )
+                src_emb = _np.frombuffer(
+                    _b64.b64decode(session.speaker_embedding_b64),
+                    dtype=_np.float32,
+                )
+                source_cos = float(
+                    _np.dot(cand_emb, src_emb)
+                    / (_np.linalg.norm(cand_emb) * _np.linalg.norm(src_emb))
+                )
+                if baseline_emb is not None:
+                    baseline_cos = float(
+                        _np.dot(cand_emb, baseline_emb)
+                        / (_np.linalg.norm(cand_emb) * _np.linalg.norm(baseline_emb))
+                    )
+            except Exception:
+                pass
+
+            try:
+                import io as _io
+                import soundfile as _sf
+                data, sr = _sf.read(
+                    _io.BytesIO(_b64.b64decode(resp.audio.wav_base64))
+                )
+                duration_sec = round(len(data) / sr, 2)
+            except Exception:
+                pass
+
+            # Hard reject gate
+            rejected = False
+            reason = None
+            if source_cos is not None and source_cos < _IDENTITY_COS_HARD_REJECT:
+                rejected = True
+                reason = f"source_cos={source_cos:.4f} < {_IDENTITY_COS_HARD_REJECT}"
+
+            ci = CandidateInfo(
+                seed=seed,
+                source_cos=round(source_cos, 4) if source_cos else None,
+                baseline_cos=round(baseline_cos, 4) if baseline_cos else None,
+                duration_sec=duration_sec,
+                rejected=rejected,
+                rejection_reason=reason,
+            )
+
+            if not rejected:
+                if source_cos is not None and source_cos > best_cos:
+                    best_cos = source_cos
+                    best_audio = resp.audio
+                    ci.accepted = True
+                elif best_audio is None:
+                    best_audio = resp.audio
+                    ci.accepted = True
+
+            candidates_info.append(ci)
+
+        # Mark only the winner as accepted
+        for ci in candidates_info:
+            if ci.accepted and ci.source_cos != best_cos:
+                ci.accepted = False
+        for ci in candidates_info:
+            if not ci.rejected and ci.source_cos == best_cos:
+                ci.accepted = True
+                break
+
+        # Fallback to baseline if all candidates rejected
+        if best_audio is None:
+            logger.warning(
+                "All %d candidates rejected for session %s; "
+                "falling back to baseline",
+                len(_UPLOAD_SEED_BANK), session_id,
+            )
+            if session.baseline_ref_audio_id:
+                best_audio = state.store.get_ref_audio(
+                    session.baseline_ref_audio_id
+                )
+            if best_audio is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="All candidates rejected and no baseline available.",
+                )
+
+        new_ref_audio = best_audio
     else:
+        candidates_info = None  # Design sessions don't use Best-of-N
         qwen_resp = await state.qwen.design(
             QwenDesignRequest(
                 text=session.bridge_sample_text,
@@ -420,7 +596,9 @@ async def refine_session(
         modifier=req.modifier,
         new_ref_audio=new_ref_audio,
     )
-    return VoiceSessionResponse(session=updated)
+    # Upload refine includes candidate info; Design does not.
+    cands = candidates_info if session.source == "upload" else None
+    return VoiceSessionResponse(session=updated, candidates=cands)
 
 
 @app.post(

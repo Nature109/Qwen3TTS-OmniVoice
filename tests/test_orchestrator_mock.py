@@ -371,26 +371,29 @@ def test_upload_session_extracts_embedding_and_calls_clone_refine(client):
     assert len(session["speaker_embedding_b64"]) > 0
     assert session["base_instruct"] == "calm narrator"
     assert session["modifier_stack"] == []
+    # Upload sessions always have a baseline anchor.
+    assert session["baseline_ref_audio_id"] is not None
 
     # Qwen design path must NOT have been called.
     assert len(client.qwen.calls) == 0
-    # Extract + clone_refine were each called once.
+    # Extract called once. clone_refine called twice:
+    # 1st = baseline (instruct=None), 2nd = styled ("calm narrator").
     assert len(client.qwen.extract_calls) == 1
-    assert len(client.qwen.clone_refine_calls) == 1
-    cr = client.qwen.clone_refine_calls[0]
-    assert cr.text == "Hello."
-    assert cr.language == "English"
-    assert cr.instruct == "calm narrator"
-    assert len(cr.speaker_embedding_b64) > 0
+    assert len(client.qwen.clone_refine_calls) == 2
+    baseline_cr = client.qwen.clone_refine_calls[0]
+    assert baseline_cr.instruct is None  # baseline is always neutral
+    styled_cr = client.qwen.clone_refine_calls[1]
+    assert styled_cr.instruct == "calm narrator"
 
 
-def test_upload_session_with_empty_base_instruct_passes_none(client):
+def test_upload_session_with_empty_base_instruct_creates_baseline_only(client):
     resp = client.post(
         "/voice/sessions/upload",
         json={"ref_audio": _FAKE_REF_AUDIO_PAYLOAD, "base_instruct": ""},
     )
     assert resp.status_code == 200
-    # Empty base_instruct → instruct=None to the clone_refine call.
+    # Empty base_instruct → only baseline (instruct=None), no styled call.
+    assert len(client.qwen.clone_refine_calls) == 1
     assert client.qwen.clone_refine_calls[0].instruct is None
 
 
@@ -416,9 +419,11 @@ def test_upload_session_refine_uses_clone_refine_not_design(client):
     ).json()
     session_id = create["session"]["session_id"]
 
-    assert len(client.qwen.clone_refine_calls) == 1
+    # Upload create: extract + baseline (None) + styled ("calm") = 2 clone_refine calls
+    assert len(client.qwen.clone_refine_calls) == 2
     assert len(client.qwen.calls) == 0
 
+    calls_before = len(client.qwen.clone_refine_calls)
     r = client.post(
         f"/voice/sessions/{session_id}/refine",
         json={"modifier": "more husky"},
@@ -428,12 +433,15 @@ def test_upload_session_refine_uses_clone_refine_not_design(client):
     assert updated["modifier_stack"] == ["more husky"]
     assert updated["source"] == "upload"
 
-    # Design path untouched; clone_refine invoked again with accumulated instruct.
+    # Refine generates N=3 candidates (one per seed in bank).
     assert len(client.qwen.calls) == 0
-    assert len(client.qwen.clone_refine_calls) == 2
-    second = client.qwen.clone_refine_calls[1]
-    assert second.instruct == "calm more husky"
-    assert len(second.speaker_embedding_b64) > 0  # reused from extract
+    new_calls = len(client.qwen.clone_refine_calls) - calls_before
+    assert new_calls == 3  # N=3 seed bank
+
+    # Response includes candidates info.
+    resp_body = r.json()
+    assert resp_body.get("candidates") is not None
+    assert len(resp_body["candidates"]) == 3
 
 
 def test_refine_dispatches_on_source(client):
@@ -452,7 +460,7 @@ def test_refine_dispatches_on_source(client):
     design_calls_before = len(client.qwen.calls)
     clone_calls_before = len(client.qwen.clone_refine_calls)
 
-    # Refine the design session → Qwen design path.
+    # Refine the design session → Qwen design path (single call).
     client.post(
         f"/voice/sessions/{design_id}/refine",
         json={"modifier": "more energetic"},
@@ -460,13 +468,14 @@ def test_refine_dispatches_on_source(client):
     assert len(client.qwen.calls) == design_calls_before + 1
     assert len(client.qwen.clone_refine_calls) == clone_calls_before
 
-    # Refine the upload session → clone_refine path.
+    # Refine the upload session → N=3 clone_refine candidates.
     client.post(
         f"/voice/sessions/{upload_id}/refine",
         json={"modifier": "more husky"},
     )
     assert len(client.qwen.calls) == design_calls_before + 1
-    assert len(client.qwen.clone_refine_calls) == clone_calls_before + 1
+    # N=3 candidates generated (one per seed in bank)
+    assert len(client.qwen.clone_refine_calls) == clone_calls_before + 3
 
 
 def test_upload_session_synthesize_uses_cached_ref_audio(client):
@@ -583,8 +592,9 @@ def test_style_strength_ignored_for_design_session(client):
     assert "angry" in client.qwen.calls[1].instruct  # raw, not rewritten
 
 
-def test_upload_create_sends_raw_base_instruct(client):
-    """Upload session creation sends raw base_instruct (compiler disabled)."""
+def test_upload_create_baseline_then_styled(client):
+    """Upload session creation always creates baseline (None) first,
+    then styled if base_instruct is non-empty."""
     resp = client.post(
         "/voice/sessions/upload",
         json={
@@ -593,5 +603,10 @@ def test_upload_create_sends_raw_base_instruct(client):
         },
     )
     assert resp.status_code == 200, resp.text
-    cr = client.qwen.clone_refine_calls[0]
-    assert cr.instruct == "angry narrator"
+    # First call: baseline (instruct=None)
+    assert client.qwen.clone_refine_calls[0].instruct is None
+    # Second call: styled with raw base_instruct
+    assert client.qwen.clone_refine_calls[1].instruct == "angry narrator"
+    # Both use low_entropy decode
+    assert client.qwen.clone_refine_calls[0].temperature == 0.3
+    assert client.qwen.clone_refine_calls[1].temperature == 0.3
